@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <!--
+    Windows App SDK 自带运行时的构建步骤会调用 mt.exe 合并清单，它读不了含中文的路径，
+    而本仓库的路径含中文。把界面工程的中间文件放到用户目录下的纯英文路径；输出目录不受影响。
+  -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Guixu.App'">
+    <BaseIntermediateOutputPath>$(LOCALAPPDATA)\Guixu2Build\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>
