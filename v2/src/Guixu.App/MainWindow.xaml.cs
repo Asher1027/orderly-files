@@ -189,6 +189,18 @@ public sealed partial class MainWindow : Window
         return Directory.Exists(text) ? OpenAsync(text) : SearchAsync(text);
     }
 
+    private async Task MarkUsedAsync(string path)
+    {
+        try
+        {
+            await using var client = await AgentClient.ConnectAsync(PipeNames.ForCurrentUser(_options.Pipe), 500);
+            await client.SendAsync(Methods.SearchUsed, IpcJson.Element(new PathRequest { Path = path }, IpcJson.Default.PathRequest));
+        }
+        catch (Exception exception) when (exception is TimeoutException or IOException)
+        {
+        }
+    }
+
     /// <summary>全局搜索：界面进程不碰索引，只把输入发给后台服务，再把结果画出来。</summary>
     private async Task SearchAsync(string text)
     {
@@ -232,6 +244,9 @@ public sealed partial class MainWindow : Window
     {
         if (FileList.SelectedItem is not FileRow row)
             return;
+        // 从搜索结果里打开的项目告诉后台服务一声，下次搜索时它会靠前。
+        if (_folder.Length == 0)
+            _ = MarkUsedAsync(row.Path);
         if (row.IsFolder)
             await OpenAsync(row.Path);
         else

@@ -279,6 +279,17 @@ public sealed class Catalog
             """).Select(row => row.Text("tag"))];
     }
 
+    /// <summary>带某个标签、当前存在的文件的路径。全局搜索的标签筛选用它。</summary>
+    public List<string> PathsWithTag(string tag)
+    {
+        using var db = Open();
+        return [.. db.Rows("""
+            SELECT f.path FROM files f JOIN tags t ON t.file_id=f.id
+            WHERE t.tagkey=? AND f.present=1 AND EXISTS
+                (SELECT 1 FROM membership m JOIN libraries l ON l.id=m.library_id WHERE m.file_id=f.id AND l.active=1 AND m.present=1)
+            """, TextKey.Fold(tag.Trim())).Select(row => row.Text("path"))];
+    }
+
     /// <summary>当前存在的文件的编号和名称，用来装载内存文件名表。</summary>
     public List<(long Id, string Name)> PresentNames()
     {

@@ -158,6 +158,49 @@ public sealed class SearchIndexTests : IDisposable
     }
 
     [Fact]
+    public void Tag_filter_uses_labels_from_the_library_catalog()
+    {
+        var contract = PutAt("工作/采购合同.pdf");
+        PutAt("工作/租赁合同.pdf");
+        var notes = PutAt("工作/会议纪要.docx");
+        _index.Scan();
+        var catalog = new Catalog(_temp.At("data", "catalog.sqlite3"));
+        catalog.SyncLibraries([new Profile { Id = "a", Name = "用户文件", Path = _root }]);
+        catalog.Scan();
+        long Id(string path) => catalog.Query(new CatalogQuery { Text = Path.GetFileName(path) }).Rows.Single().Id;
+        catalog.SetLabels([Id(contract), Id(notes)], tags: "重要, Work");
+        _index.TagPaths = catalog.PathsWithTag;
+
+        Assert.Equal(["采购合同.pdf"], Names("合同 #重要"));
+        Assert.Equal(["会议纪要.docx", "采购合同.pdf"], Names("#work").Order(StringComparer.Ordinal));
+        Assert.Equal(["采购合同.pdf"], Names("#重要 .pdf"));
+        Assert.Empty(Names("合同 #没有这个标签"));
+        Assert.Null(_index.Search("合同 #重要", 10, Now).Note);
+        // 标签去掉之后不再命中。
+        catalog.SetLabels([Id(contract)], tags: "");
+        Assert.Empty(Names("合同 #重要"));
+    }
+
+    [Fact]
+    public void Recently_used_items_rank_higher_and_survive_restart_and_rescan()
+    {
+        PutAt("报告模板.docx");
+        var used = PutAt("归档/2024 年度报告.docx");
+        _index.Scan();
+        Assert.Equal("报告模板.docx", Names("报告")[0]);
+        _index.MarkUsed(used);
+        Assert.Equal("2024 年度报告.docx", Names("报告")[0]);
+        // 不在索引里的路径记下来也不出错。
+        _index.MarkUsed(_temp.At("别处", "不在索引里.txt"));
+
+        var resumed = new SearchIndex(_index.DatabasePath);
+        resumed.Load();
+        Assert.Equal("2024 年度报告.docx", resumed.Search("报告", 10, Now).Hits[0].Name);
+        resumed.Scan();
+        Assert.Equal("2024 年度报告.docx", resumed.Search("报告", 10, Now).Hits[0].Name);
+    }
+
+    [Fact]
     public void Index_survives_restart()
     {
         PutAt("资料/年度总结.docx");

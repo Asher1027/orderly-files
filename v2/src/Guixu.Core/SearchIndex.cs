@@ -22,10 +22,19 @@ public sealed record IndexChange(IndexChangeKind Kind, string Path, string? NewP
 /// </summary>
 public sealed class SearchIndex
 {
+    private const int RecentLimit = 500;
+
     private readonly Lock _gate = new();
     private NameIndex _names = new();
+    private HashSet<long> _recent = [];
 
     public string DatabasePath { get; }
+
+    /// <summary>
+    /// 给出带某个标签的文件路径。标签保存在托管库索引里，由宿主把两者接起来；
+    /// 没有接时，输入里的 #标签 会被忽略并在结果里说明。
+    /// </summary>
+    public Func<string, IEnumerable<string>>? TagPaths { get; set; }
 
     public SearchIndex(string databasePath)
     {
@@ -40,6 +49,7 @@ public sealed class SearchIndex
             CREATE TABLE IF NOT EXISTS entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, dir INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
                 folder INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, UNIQUE(dir, name));
+            CREATE TABLE IF NOT EXISTS recent (path TEXT PRIMARY KEY COLLATE NOCASE, used REAL NOT NULL);
             """;
         command.ExecuteNonQuery();
     }
@@ -121,6 +131,27 @@ public sealed class SearchIndex
                 names.Add(reader.GetInt64(0), reader.GetString(1), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(2) != 0));
             names.Compact();
             _names = names;
+            // 最近使用的记录按路径保存；条目编号在重新扫描后会变，所以每次装载后重新对应。
+            _recent = [.. db.Rows("SELECT path FROM recent ORDER BY used DESC LIMIT ?", RecentLimit)
+                .Select(row => Entry(db, row.Text("path"))?.Long("id")).OfType<long>()];
+        }
+    }
+
+    /// <summary>
+    /// 记下一个文件或文件夹刚被打开或整理过，之后搜索时它会靠前。只保留最近的 500 条。
+    /// </summary>
+    public void MarkUsed(string path)
+    {
+        lock (_gate)
+        {
+            using var db = new Db(DatabasePath);
+            db.Run("INSERT INTO recent VALUES(?,?) ON CONFLICT(path) DO UPDATE SET used=excluded.used",
+                path, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+            db.Run("DELETE FROM recent WHERE path NOT IN (SELECT path FROM recent ORDER BY used DESC LIMIT ?)", RecentLimit);
+            var id = Entry(db, path)?.Long("id");
+            db.Commit();
+            if (id is not null)
+                _recent = [.. _recent, id.Value];
         }
     }
 
@@ -128,8 +159,22 @@ public sealed class SearchIndex
     public SearchPage Search(string text, int limit = 50, DateTime? now = null)
     {
         var query = SearchQuery.Parse(text, now);
-        var note = query.Tag is null ? null : "标签筛选还没有接入全局搜索，已忽略 #" + query.Tag;
-        var result = _names.Search(query, limit);
+        string? note = null;
+        HashSet<long>? allowed = null;
+        if (query.Tag is not null)
+        {
+            if (TagPaths is null)
+            {
+                note = "标签筛选还没有接入全局搜索，已忽略 #" + query.Tag;
+            }
+            else
+            {
+                // 标签只打在托管库的文件上：先取出带这个标签的路径，再限定在它们对应的条目里搜索。
+                using var db = new Db(DatabasePath);
+                allowed = [.. TagPaths(query.Tag).Select(path => Entry(db, path)?.Long("id")).OfType<long>()];
+            }
+        }
+        var result = _names.Search(query, limit, allowed, _recent);
         var hits = new List<SearchHit>(result.Ids.Count);
         if (result.Ids.Count > 0)
         {

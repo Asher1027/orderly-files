@@ -9,6 +9,7 @@ using Guixu.Ipc;
 //   Guixu.Agent --pipe <后缀>      在管道名后加后缀，供测试与多开使用
 //   Guixu.Agent --ping             连接已运行的服务并打印握手结果
 //   Guixu.Agent --stop             请求已运行的服务退出
+//   Guixu.Agent --import-legacy [目录]  导入 1.4.0 的数据（默认 %LOCALAPPDATA%\GuiyiOrganizer）；需先退出后台服务
 //   Guixu.Agent --index-add <目录>     让已运行的服务把这个文件夹加入全局搜索（后台扫描）
 //   Guixu.Agent --index-remove <目录>  从全局搜索里去掉这个文件夹
 //   Guixu.Agent --index-status         索引范围、条目数、是否正在扫描
@@ -72,6 +73,38 @@ var dataDirectory = Option("--data") ?? Path.Combine(Environment.GetFolderPath(E
 var pipeName = PipeNames.ForCurrentUser(Option("--pipe"));
 var version = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0.0.0";
 
+if (args.Contains("--import-legacy"))
+{
+    // 把 1.4.0 的数据复制进 2.0 的数据目录。后台服务必须没有在运行：导入期间占着它的实例锁。
+    var legacy = Option("--import-legacy") is { } given && !given.StartsWith("--") ? given : LegacyImport.DefaultSource;
+    ProcessLock exclusive;
+    try
+    {
+        exclusive = new ProcessLock(Path.Combine(dataDirectory, "agent.lock"));
+    }
+    catch (GuixuException)
+    {
+        Console.Error.WriteLine("后台服务正在运行。请先用 --stop 退出它，再导入。");
+        return 3;
+    }
+    try
+    {
+        using var held = exclusive;
+        var report = LegacyImport.Run(legacy, dataDirectory);
+        Console.WriteLine($"已从 {report.Source} 导入：托管库 {report.Profiles} 个，监测来源 {report.Watches} 个，操作记录 {report.Tasks} 条，索引文件 {report.CatalogFiles} 个，标签 {report.Tags} 个。");
+        foreach (var line in report.Skipped)
+            Console.WriteLine("跳过  " + line);
+        foreach (var line in report.Notes)
+            Console.WriteLine("注意  " + line);
+        return 0;
+    }
+    catch (GuixuException exception)
+    {
+        Console.Error.WriteLine(exception.Message);
+        return 1;
+    }
+}
+
 // 以下几个选项是客户端：连上已运行的后台服务，发一个请求，打印结果后退出。
 (string Method, System.Text.Json.JsonElement? Payload)? clientRequest =
     args.Contains("--stop") ? (Methods.Shutdown, null)
@@ -116,7 +149,8 @@ using (instance)
     // 启动时先核对上次中断的操作，再开始接受请求。
     var recovered = organizer.Recover().Count;
     // 全局搜索：装载上次的索引并开始监听变更。不在启动时重新扫描磁盘。
-    using var indexHost = new IndexHost(Path.Combine(dataDirectory, "search.sqlite3"));
+    var catalog = new Catalog(Path.Combine(dataDirectory, "catalog.sqlite3"));
+    using var indexHost = new IndexHost(Path.Combine(dataDirectory, "search.sqlite3"), catalog: catalog);
     indexHost.Start();
     var server = new AgentServer(organizer, pipeName, version, recovered, indexHost);
     Console.CancelKeyPress += (_, e) =>

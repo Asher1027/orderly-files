@@ -87,7 +87,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                     Status = record.Status ?? Organizer.TaskStatus(record), Items = record.Items.Count,
                 }).ToList(), IpcJson.Default.ListTaskSummary)),
                 Methods.Shutdown => request.Reply(),
-                Methods.Search or Methods.IndexStatus or Methods.IndexAddRoot or Methods.IndexRemoveRoot or Methods.IndexRescan
+                Methods.Search or Methods.SearchUsed or Methods.IndexStatus or Methods.IndexAddRoot or Methods.IndexRemoveRoot or Methods.IndexRescan
                     => HandleIndex(request),
                 _ => request.Fail($"未知请求：{request.Method}"),
             };
@@ -118,6 +118,9 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                     Hits = [.. page.Hits.Select(hit => new SearchHitDto { Path = hit.Path, Name = hit.Name, Folder = hit.IsFolder, Size = hit.Size, Mtime = hit.MtimeNs })],
                     Total = page.Total, Note = page.Note, Micros = (long)clock.Elapsed.TotalMicroseconds,
                 }, IpcJson.Default.SearchReply));
+            case Methods.SearchUsed:
+                index.Index.MarkUsed(RequestedPath() ?? throw new GuixuException("没有给出被打开的路径。"));
+                return request.Reply();
             case Methods.IndexAddRoot:
                 _ = index.AddRoot(RequestedPath() ?? throw new GuixuException("没有给出要索引的文件夹。"));
                 break;

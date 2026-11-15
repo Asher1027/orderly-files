@@ -42,6 +42,8 @@ public static class Methods
     public const string Shutdown = "shutdown";
     /// <summary>全局搜索。请求 <see cref="SearchRequest"/>，响应 <see cref="SearchReply"/>。</summary>
     public const string Search = "search";
+    /// <summary>告诉后台服务某个搜索结果被打开了，之后它会靠前。请求 <see cref="PathRequest"/>。</summary>
+    public const string SearchUsed = "search.used";
     /// <summary>索引状态：范围、条目数、是否正在扫描。响应 <see cref="IndexStatus"/>。</summary>
     public const string IndexStatus = "index.status";
     /// <summary>增加一个索引范围并在后台扫描。请求 <see cref="PathRequest"/>，立即返回 <see cref="IndexStatus"/>。</summary>

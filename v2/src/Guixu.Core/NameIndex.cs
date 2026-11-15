@@ -178,9 +178,11 @@ public sealed class NameIndex
     /// 纯字母的词还可以匹配完整拼音（hetong、het → 合同）。
     /// 返回得分最高的前 <paramref name="limit"/> 个编号和匹配总数。只有筛选没有词时按修改时间从新到旧。
     /// </summary>
-    public NameSearchResult Search(SearchQuery query, int limit = 50)
+    /// <param name="allowed">不为 null 时只在这些编号里找（标签筛选用）。</param>
+    /// <param name="recent">最近打开或整理过的编号，命中时加分。</param>
+    public NameSearchResult Search(SearchQuery query, int limit = 50, IReadOnlySet<long>? allowed = null, IReadOnlySet<long>? recent = null)
     {
-        if (query.Terms.Count == 0 && !query.HasFilters)
+        if (query.Terms.Count == 0 && !query.HasFilters && allowed is null)
             return new NameSearchResult([], 0);
         var terms = query.Terms.Select(text => new Term(text)).ToArray();
         var extensions = query.Extensions.Select(extension => Encoding.UTF8.GetBytes("." + extension)).ToArray();
@@ -208,6 +210,8 @@ public sealed class NameIndex
             {
                 if (_removed[entry] || !PassesFilters(entry, query, extensions))
                     continue;
+                if (allowed is not null && !allowed.Contains(_ids[entry]))
+                    continue;
                 long score;
                 if (terms.Length == 0)
                 {
@@ -228,6 +232,9 @@ public sealed class NameIndex
                     if (!matched)
                         continue;
                     score = Score(entry, name, terms, query.NowNs);
+                    // 最近打开或整理过的：排在“以输入开头”之前，仅次于名称完全相同。
+                    if (recent is not null && recent.Contains(_ids[entry]))
+                        score += 250;
                 }
                 total++;
                 // 小顶堆只留得分最高的 limit 个；得分相同时先加入的排前面。

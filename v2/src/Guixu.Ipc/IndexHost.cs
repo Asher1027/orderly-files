@@ -15,9 +15,12 @@ public sealed class IndexHost : IDisposable
     public string? LastError { get; private set; }
     public bool Scanning => Volatile.Read(ref _scanning) > 0;
 
-    public IndexHost(string databasePath, TimeSpan? notificationDelay = null)
+    /// <param name="catalog">托管库索引；给出后全局搜索支持 #标签 筛选。</param>
+    public IndexHost(string databasePath, TimeSpan? notificationDelay = null, Catalog? catalog = null)
     {
         Index = new SearchIndex(databasePath);
+        if (catalog is not null)
+            Index.TagPaths = catalog.PathsWithTag;
         _watcher = new IndexWatcher(Index, notificationDelay);
     }
 
