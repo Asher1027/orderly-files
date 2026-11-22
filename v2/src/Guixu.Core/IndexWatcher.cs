@@ -68,6 +68,8 @@ public sealed class IndexWatcher : IDisposable
     {
         lock (_flushing)
         {
+            if (_disposed)
+                return;
             var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             while (_rescan.TryDequeue(out var root))
                 roots.Add(root);
@@ -93,8 +95,17 @@ public sealed class IndexWatcher : IDisposable
     public void Dispose()
     {
         Stop();
-        _timer.Dispose();
+        _disposed = true;
+        // 等正在进行的那次写入结束，之后不再碰索引库：调用方接着就可能关闭或删除它。
+        using var finished = new ManualResetEvent(false);
+        if (_timer.Dispose(finished))
+            finished.WaitOne(TimeSpan.FromSeconds(10));
+        lock (_flushing)
+        {
+        }
     }
+
+    private volatile bool _disposed;
 
     private void Queue(IndexChange change)
     {

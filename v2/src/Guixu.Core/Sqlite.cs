@@ -7,6 +7,7 @@ internal sealed class Row(Dictionary<string, object?> values)
 {
     public long Long(string key) => Convert.ToInt64(values[key]);
     public string Text(string key) => (string)values[key]!;
+    public string? TextOrNull(string key) => values[key] as string;
     public bool Flag(string key) => Convert.ToInt64(values[key]) != 0;
     public double? Real(string key) => values[key] is null ? null : Convert.ToDouble(values[key]);
 }

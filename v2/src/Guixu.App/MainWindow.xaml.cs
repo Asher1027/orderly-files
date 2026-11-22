@@ -327,6 +327,11 @@ public sealed partial class MainWindow : Window
 
     private void OnNotify(object sender, RoutedEventArgs e)
     {
+        if (_options.Aumid is not null)
+        {
+            ShowClassicNotification(_options.Aumid);
+            return;
+        }
         try
         {
             if (!_notificationsRegistered)
@@ -335,8 +340,23 @@ public sealed partial class MainWindow : Window
                     DispatcherQueue.TryEnqueue(() => StatusText.Text = args.Arguments.TryGetValue("action", out var action) && action == "undo"
                         ? "通知上的“撤销”被点击：正式版在这里请求后台服务撤销。"
                         : "通知被点击。");
-                AppNotificationManager.Default.Register();
+                // 非商店安装的程序必须自己给出名称和图标。只调用 Register() 时，Windows 的登记里没有名称和图标，
+                // 通知会被悄悄丢掉：不弹横幅，通知中心里也没有（2026-11-22 实测发现）。
+                var icon = new Uri(Path.Combine(AppContext.BaseDirectory, "Assets", "guixu.ico"));
+                AppNotificationManager.Default.Register("归序", icon);
                 _notificationsRegistered = true;
+            }
+            var setting = AppNotificationManager.Default.Setting;
+            if (setting != AppNotificationSetting.Enabled)
+            {
+                StatusText.Text = setting switch
+                {
+                    AppNotificationSetting.DisabledForApplication => "系统设置里关闭了归序的通知，请在“设置 › 系统 › 通知”里打开。",
+                    AppNotificationSetting.DisabledForUser => "系统设置里关闭了所有通知。",
+                    AppNotificationSetting.DisabledByGroupPolicy => "通知被组策略禁止。",
+                    _ => $"通知不可用：{setting}",
+                };
+                return;
             }
             AppNotificationManager.Default.Show(new AppNotificationBuilder()
                 .AddText("归序小样 · 测试通知")
@@ -345,10 +365,84 @@ public sealed partial class MainWindow : Window
                 .AddButton(new AppNotificationButton("打开位置").AddArgument("action", "reveal"))
                 .BuildNotification());
             StatusText.Text = "测试通知已发送。请点通知上的“撤销”，看这里是否有反应。";
+            _ = ReportDeliveredAsync();
         }
         catch (Exception exception)
         {
             StatusText.Text = "通知发送失败：" + exception.Message;
+        }
+    }
+
+    private Windows.UI.Notifications.ToastNotification? _toast;
+
+    /// <summary>
+    /// 经典通知接口：用开始菜单快捷方式上的应用身份发通知。实测（Windows 11 26200）只在注册表里登记的身份，
+    /// 通知会被收下但不显示；Windows App SDK 的通知接口在非商店安装时用的正是这种身份。
+    /// 进程还在时，点通知上的按钮会触发 Activated 事件。
+    /// </summary>
+    private void ShowClassicNotification(string aumid)
+    {
+        try
+        {
+            var xml = new Windows.Data.Xml.Dom.XmlDocument();
+            xml.LoadXml("""
+                <toast launch="action=open">
+                  <visual><binding template="ToastGeneric">
+                    <text>归序小样 · 测试通知</text>
+                    <text>这是一条测试，没有文件被移动。</text>
+                  </binding></visual>
+                  <actions>
+                    <action content="撤销" arguments="action=undo" activationType="foreground"/>
+                    <action content="打开位置" arguments="action=reveal" activationType="foreground"/>
+                  </actions>
+                </toast>
+                """);
+            _toast = new Windows.UI.Notifications.ToastNotification(xml) { Tag = "guixu-spike", Group = "guixu-spike" };
+            _toast.Activated += (_, args) =>
+            {
+                var arguments = (args as Windows.UI.Notifications.ToastActivatedEventArgs)?.Arguments ?? "";
+                DispatcherQueue.TryEnqueue(() => StatusText.Text = arguments == "action=undo"
+                    ? "通知上的“撤销”被点击：正式版在这里请求后台服务撤销。"
+                    : $"通知被点击（{arguments}）。");
+            };
+            var notifier = Windows.UI.Notifications.ToastNotificationManager.CreateToastNotifier(aumid);
+            // 快捷方式身份在系统设置里还没有记录时，读 Setting 会报“找不到元素”（0x80070490），但通知照样能发；
+            // 只有明确读到“被关闭”才不发。
+            Windows.UI.Notifications.NotificationSetting? setting = null;
+            try
+            {
+                setting = notifier.Setting;
+            }
+            catch (System.Runtime.InteropServices.COMException)
+            {
+            }
+            if (setting is { } known && known != Windows.UI.Notifications.NotificationSetting.Enabled)
+            {
+                StatusText.Text = $"这个应用身份的通知被关闭了：{known}";
+                return;
+            }
+            notifier.Show(_toast);
+            StatusText.Text = "测试通知已发送（经典接口）。请点通知上的“撤销”，看这里是否有反应。";
+        }
+        catch (Exception exception)
+        {
+            StatusText.Text = $"通知发送失败：{exception.GetType().Name} 0x{exception.HResult:X8} {exception.Message}";
+        }
+    }
+
+    /// <summary>问 Windows 现在留着几条归序的通知：发出去却是 0 条，说明系统收下后丢掉了。</summary>
+    private async Task ReportDeliveredAsync()
+    {
+        try
+        {
+            await Task.Delay(1000);
+            var delivered = await AppNotificationManager.Default.GetAllAsync();
+            AgentText.Text = $"Windows 里现有 {delivered.Count} 条归序通知";
+            _report["notificationsDelivered"] = delivered.Count;
+        }
+        catch (Exception exception)
+        {
+            AgentText.Text = "查询通知失败：" + exception.Message;
         }
     }
 

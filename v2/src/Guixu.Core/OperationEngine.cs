@@ -1,0 +1,869 @@
+namespace Guixu.Core;
+
+/// <summary>统一操作引擎的操作类型。</summary>
+public static class OpKind
+{
+    public const string Move = "move";
+    public const string Copy = "copy";
+    public const string Rename = "rename";
+    public const string NewFolder = "new_folder";
+    public const string NewFile = "new_file";
+    /// <summary>删除到回收区。</summary>
+    public const string Delete = "delete";
+    /// <summary>从回收区恢复。</summary>
+    public const string Restore = "restore";
+    /// <summary>彻底删除，不能撤销。</summary>
+    public const string Purge = "purge";
+
+    public static string Label(string? kind) => kind switch
+    {
+        Move => "移动", Copy => "复制", Rename => "重命名", NewFolder => "新建文件夹", NewFile => "新建文件",
+        Delete => "删除", Restore => "恢复", Purge => "彻底删除", _ => "整理",
+    };
+}
+
+public static class OpStatus
+{
+    public const string Done = "done";
+    public const string Skipped = "skipped";
+}
+
+/// <summary>目标位置已有同名项时怎么办。</summary>
+public enum Collision
+{
+    /// <summary>保留两者，新的一个加编号，例如“报告 (2).pdf”。默认。</summary>
+    KeepBoth,
+    /// <summary>跳过这一项。</summary>
+    Skip,
+}
+
+/// <summary>
+/// 统一操作引擎：移动、复制、重命名、新建、删除到回收区、从回收区恢复、彻底删除。
+/// 每次操作是一条记录，逐项先写日志再执行；除彻底删除外都有逆操作，撤销时按相反顺序执行。
+/// 记录保存在数据目录的 operations 子目录，与整理任务的日志分开，格式相同。
+/// 安全规则沿用整理引擎：不覆盖同名项；跨盘先复制、核对内容后再删源；中断后启动时核对；拿不准就两处都保留。
+/// </summary>
+public sealed class OperationEngine
+{
+    public const string DefaultFolderName = "新建文件夹";
+
+    private readonly FileOps _ops;
+    private readonly string _lockPath;
+
+    public HistoryStore Store { get; }
+    public RecycleArea Recycle { get; }
+    /// <summary>新建文件时使用的模板文件夹：按扩展名找同名模板，没有时建空文件。</summary>
+    public string TemplatesFolder { get; }
+
+    /// <param name="dataDirectory">数据目录：操作日志、回收区清单和模板都在这里。</param>
+    /// <param name="recycleLocator">回收区位置；不给时用每个磁盘根目录（测试时换成临时目录）。</param>
+    public OperationEngine(string dataDirectory, FileOps? ops = null, Func<string, string>? recycleLocator = null)
+    {
+        var journal = Path.Combine(dataDirectory, "operations");
+        Store = new HistoryStore(journal);
+        Recycle = new RecycleArea(Path.Combine(dataDirectory, "recycle.sqlite3"), recycleLocator);
+        TemplatesFolder = Path.Combine(dataDirectory, "templates");
+        _lockPath = Path.Combine(journal, "operation.lock");
+        _ops = ops ?? FileOps.Default;
+    }
+
+    public List<TaskRecord> History() => Store.History();
+
+    public TaskRecord? Find(string id) => History().FirstOrDefault(record => record.Id == id);
+
+    // ── 发起操作 ─────────────────────────────────────────────
+
+    /// <summary>在 parent 里新建文件夹。名称已被占用时自动编号。</summary>
+    public TaskRecord NewFolder(string parent, string? name = null)
+    {
+        var folder = ExistingFolder(parent);
+        var target = Files.FreeTarget(folder, Names.Check(name ?? DefaultFolderName), new HashSet<string>(), out _);
+        return Run(OpKind.NewFolder, folder, [Item(OpKind.NewFolder, "", target, folder: true)], (_, _, item) =>
+        {
+            if (Files.Exists(item.Target))
+                throw Errors.Exists(item.Target);
+            Directory.CreateDirectory(item.Target);
+        });
+    }
+
+    /// <summary>在 parent 里新建文件。模板文件夹里有同扩展名的模板就复制它，否则建空文件。名称已被占用时自动编号。</summary>
+    public TaskRecord NewFile(string parent, string name)
+    {
+        var folder = ExistingFolder(parent);
+        var target = Files.FreeTarget(folder, Names.Check(name), new HashSet<string>(), out _);
+        return Run(OpKind.NewFile, folder, [Item(OpKind.NewFile, "", target, folder: false)], (record, index, item) =>
+        {
+            var template = Template(Files.Extension(Path.GetFileName(item.Target)));
+            if (template is null)
+            {
+                using (new FileStream(item.Target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                }
+                return;
+            }
+            var context = Context(record, index, null);
+            var temporary = Temporary(item.Target, context.Token);
+            context.Journal("copying", temporary);
+            _ops.CopyFileVerified(template, temporary, context);
+            context.Journal("verified", temporary);
+            _ops.RenameExclusive(temporary, item.Target);
+            context.Journal("published", temporary);
+        });
+    }
+
+    /// <summary>
+    /// 改名。新名称已被占用时失败而不编号（和资源管理器一样，由用户另取）；只改大小写可以。
+    /// </summary>
+    public TaskRecord Rename(string path, string newName)
+    {
+        var source = ExistingEntry(path);
+        var name = Names.Check(newName);
+        var target = Path.Combine(Path.GetDirectoryName(source)!, name);
+        var item = Item(OpKind.Rename, source, target, Directory.Exists(source), Files.Signature(source));
+        if (string.Equals(Path.GetFileName(source), name, StringComparison.Ordinal))
+            Skip(item, "名称没有变化。");
+        else if (Files.Exists(target) && !Paths.Same(source, target))
+            throw new GuixuException($"这个位置已经有名为“{name}”的文件或文件夹。");
+        return Run(OpKind.Rename, Path.GetDirectoryName(source)!, [item], (record, index, current) => MoveEntry(record, index, current.Source, current.Target, null));
+    }
+
+    /// <summary>把一批文件和文件夹移到 destination。同盘只是改位置，跨盘先复制核对再删源。</summary>
+    public TaskRecord Move(IEnumerable<string> paths, string destination, Collision collision = Collision.KeepBoth,
+        Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null) =>
+        Transfer(OpKind.Move, paths, destination, collision, progress, control, phase);
+
+    /// <summary>把一批文件和文件夹复制到 destination。副本先写成临时文件，核对内容后才出现在目标名称下。</summary>
+    public TaskRecord Copy(IEnumerable<string> paths, string destination, Collision collision = Collision.KeepBoth,
+        Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null) =>
+        Transfer(OpKind.Copy, paths, destination, collision, progress, control, phase);
+
+    /// <summary>删除到回收区：移进同盘的回收区文件夹，按原位置记录，可以撤销或在回收区里找回。</summary>
+    public TaskRecord Delete(IEnumerable<string> paths, Action<int, int, string>? progress = null, TaskControl? control = null)
+    {
+        var items = new List<TaskItem>();
+        foreach (var path in Distinct(paths))
+        {
+            var item = Item(OpKind.Delete, path, "", Directory.Exists(path));
+            if (!Files.Exists(path))
+                Skip(item, "已经不存在。");
+            else if (Path.GetPathRoot(path) is { } root && Paths.Same(root, path))
+                Skip(item, "不能删除整个磁盘。");
+            else if (path.Split(Path.DirectorySeparatorChar).Contains(RecycleArea.FolderName, StringComparer.OrdinalIgnoreCase))
+                Skip(item, "这是回收区里的内容，请在回收区里处理。");
+            else
+                item.Signature = Files.Signature(path);
+            items.Add(item);
+        }
+        var parent = items.Count > 0 ? Path.GetDirectoryName(items[0].Source) ?? "" : "";
+        return Run(OpKind.Delete, parent, items, (record, index, item) => MoveToRecycle(record, index, item), progress, control);
+    }
+
+    /// <summary>从回收区恢复到原位置；原位置已被占用时恢复为带编号的名称，原文件夹不在了就重建。</summary>
+    public TaskRecord Restore(IEnumerable<string> recycleIds)
+    {
+        var items = new List<TaskItem>();
+        var reserved = new HashSet<string>();
+        foreach (var id in recycleIds.Distinct())
+        {
+            var entry = Recycle.Get(id);
+            if (entry is null)
+            {
+                items.Add(Skip(Item(OpKind.Restore, "", "", false), "回收区里已经没有这一项。"));
+                continue;
+            }
+            var target = Files.FreeTarget(entry.OriginalFolder, entry.Name, reserved, out var renamed);
+            var item = Item(OpKind.Restore, entry.StoredPath, target, entry.Folder);
+            item.RecycleId = id;
+            if (renamed)
+                item.Conflict = "原位置已有同名项，已编号";
+            if (Files.Exists(entry.StoredPath))
+                item.Signature = Files.Signature(entry.StoredPath);
+            else
+                Skip(item, "回收区里的内容已不在，无法恢复。");
+            items.Add(item);
+        }
+        var parent = items.FirstOrDefault(item => item.Target.Length > 0) is { } first ? Path.GetDirectoryName(first.Target)! : "";
+        return Run(OpKind.Restore, parent, items, (record, index, item) =>
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(item.Target)!);
+            MoveEntry(record, index, item.Source, item.Target, null);
+            Recycle.Remove(item.RecycleId!);
+        });
+    }
+
+    /// <summary>彻底删除磁盘上的文件和文件夹。不能撤销，调用方必须先让用户单独确认。</summary>
+    public TaskRecord Purge(IEnumerable<string> paths)
+    {
+        var items = new List<TaskItem>();
+        foreach (var path in Distinct(paths))
+        {
+            var item = Item(OpKind.Purge, path, "", Directory.Exists(path));
+            if (!Files.Exists(path))
+                Skip(item, "已经不存在。");
+            else if (Path.GetPathRoot(path) is { } root && Paths.Same(root, path))
+                Skip(item, "不能删除整个磁盘。");
+            items.Add(item);
+        }
+        var parent = items.Count > 0 ? Path.GetDirectoryName(items[0].Source) ?? "" : "";
+        return Run(OpKind.Purge, parent, items, (_, _, item) => DeleteForever(item.Source));
+    }
+
+    /// <summary>从回收区里彻底删除（清空回收区或删除其中几项）。不能撤销。</summary>
+    public TaskRecord PurgeRecycled(IEnumerable<string> recycleIds)
+    {
+        var items = new List<TaskItem>();
+        foreach (var id in recycleIds.Distinct())
+        {
+            var entry = Recycle.Get(id);
+            var item = Item(OpKind.Purge, entry?.StoredPath ?? "", "", entry?.Folder ?? false);
+            item.RecycleId = id;
+            if (entry is null)
+                Skip(item, "回收区里已经没有这一项。");
+            items.Add(item);
+        }
+        return Run(OpKind.Purge, "", items, (_, _, item) =>
+        {
+            if (Files.Exists(item.Source))
+                DeleteForever(item.Source);
+            Recycle.Remove(item.RecycleId!);
+        });
+    }
+
+    // ── 撤销 ─────────────────────────────────────────────────
+
+    /// <summary>撤销最近一条还能撤销的操作（Ctrl+Z）。</summary>
+    public UndoResult UndoLatest()
+    {
+        var record = History().FirstOrDefault(Undoable)
+            ?? throw new GuixuException("没有可以撤销的操作。");
+        return Undo(record);
+    }
+
+    public static bool Undoable(TaskRecord record) =>
+        record.Kind != OpKind.Purge && record.Items.Any(item => item.Status == OpStatus.Done);
+
+    /// <summary>
+    /// 撤销一条操作记录里已完成的各项，按相反顺序。某一项的现状与记录对不上时（被改过、原位置被占用）
+    /// 保留现状并说明原因，其余照常撤销。
+    /// </summary>
+    public UndoResult Undo(TaskRecord record)
+    {
+        if (record.Kind == OpKind.Purge)
+            return new UndoResult(0, ["彻底删除无法撤销。"]);
+        using var guard = new ProcessLock(_lockPath);
+        var restored = 0;
+        var errors = new List<string>();
+        for (var index = record.Items.Count - 1; index >= 0; index--)
+        {
+            var item = record.Items[index];
+            if (item.Status != OpStatus.Done)
+                continue;
+            try
+            {
+                UndoItem(record, index, item);
+                item.Status = ItemStatus.Undone;
+                restored++;
+            }
+            catch (Exception exception) when (Errors.IsExpected(exception))
+            {
+                item.Error = Errors.Text(exception);
+                errors.Add($"{DisplayName(item)}：{item.Error}");
+            }
+            Store.Save(record, index);
+        }
+        record.Status = StatusOf(record);
+        Store.Save(record);
+        return new UndoResult(restored, errors);
+    }
+
+    private void UndoItem(TaskRecord record, int index, TaskItem item)
+    {
+        switch (item.Op)
+        {
+            case OpKind.Move or OpKind.Rename:
+                if (!Files.Exists(item.Target))
+                    throw new GuixuException("已不在移动后的位置，未撤销。");
+                if (!SameEntry(item.Target, item.TargetSignature, item.Folder == true))
+                    throw new GuixuException("移动之后已被修改，保留现状。");
+                if (Files.Exists(item.Source) && !Paths.Same(item.Source, item.Target))
+                    throw new GuixuException("原位置已有同名项，未覆盖。");
+                Directory.CreateDirectory(Path.GetDirectoryName(item.Source)!);
+                MoveEntry(record, index, item.Target, item.Source, null);
+                item.RestoredSignature = Files.Signature(item.Source);
+                break;
+            case OpKind.Copy:
+                if (!Files.Exists(item.Target))
+                    throw new GuixuException("副本已不在原处。");
+                if (!SameEntry(item.Target, item.TargetSignature, item.Folder == true))
+                    throw new GuixuException("副本已被修改，保留现状。");
+                // 撤销复制不直接删副本，而是放进回收区，万一撤错了还能找回。
+                item.RecycleId = RecycleEntryFor(record, index, item.Target).Id;
+                break;
+            case OpKind.NewFolder:
+                if (!Directory.Exists(item.Target))
+                    throw new GuixuException("文件夹已不在原处。");
+                if (Directory.EnumerateFileSystemEntries(item.Target).Any())
+                    throw new GuixuException("文件夹里已有内容，保留。");
+                Directory.Delete(item.Target);
+                break;
+            case OpKind.NewFile:
+                if (!File.Exists(item.Target))
+                    throw new GuixuException("文件已不在原处。");
+                if (!SameEntry(item.Target, item.TargetSignature, false))
+                    throw new GuixuException("文件已被修改，保留。");
+                _ops.Delete(item.Target);
+                break;
+            case OpKind.Delete:
+                var entry = Recycle.Get(item.RecycleId ?? "") ?? throw new GuixuException("回收区里已经没有这一项。");
+                var back = Files.FreeTarget(Path.GetDirectoryName(item.Source)!, Path.GetFileName(item.Source), new HashSet<string>(), out var renamed);
+                Directory.CreateDirectory(Path.GetDirectoryName(back)!);
+                MoveEntry(record, index, entry.StoredPath, back, null);
+                Recycle.Remove(entry.Id);
+                item.RestoredSignature = Files.Signature(back);
+                if (renamed)
+                    item.Error = $"原位置已被占用，已恢复为“{Path.GetFileName(back)}”。";
+                break;
+            case OpKind.Restore:
+                if (!Files.Exists(item.Target))
+                    throw new GuixuException("已不在恢复后的位置。");
+                if (!SameEntry(item.Target, item.TargetSignature, item.Folder == true))
+                    throw new GuixuException("恢复之后已被修改，保留现状。");
+                item.RecycleId = RecycleEntryFor(record, index, item.Target).Id;
+                break;
+            default:
+                throw new GuixuException("这一项不能撤销。");
+        }
+    }
+
+    // ── 中断后的核对 ─────────────────────────────────────────
+
+    /// <summary>启动时核对上次中断的操作。拿不准的标记为需要核对，现有文件全部保留。</summary>
+    public List<TaskRecord> Recover()
+    {
+        var reports = new List<TaskRecord>();
+        using var guard = new ProcessLock(_lockPath);
+        foreach (var record in History())
+        {
+            var changed = false;
+            for (var index = 0; index < record.Items.Count; index++)
+            {
+                var item = record.Items[index];
+                if (item.Status == ItemStatus.Queued)
+                {
+                    item.Status = ItemStatus.Cancelled;
+                    item.Error = "上次退出时尚未处理。";
+                }
+                else if (item.Status == ItemStatus.Pending)
+                {
+                    Settle(item, null);
+                }
+                else
+                {
+                    continue;
+                }
+                changed = true;
+                Store.Save(record, index);
+            }
+            if (!changed)
+                continue;
+            record.Status = StatusOf(record);
+            Store.Save(record);
+            reports.Add(record);
+        }
+        return reports;
+    }
+
+    // ── 执行框架 ─────────────────────────────────────────────
+
+    private delegate void Perform(TaskRecord record, int index, TaskItem item);
+
+    private TaskRecord Run(string kind, string root, List<TaskItem> items, Perform perform,
+        Action<int, int, string>? progress = null, TaskControl? control = null)
+    {
+        using var guard = new ProcessLock(_lockPath);
+        var record = new TaskRecord
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Time = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
+            Root = root,
+            Kind = kind,
+            Status = "running",
+            Items = items,
+        };
+        Store.Save(record);
+        for (var index = 0; index < items.Count; index++)
+        {
+            var item = items[index];
+            if (item.Status == OpStatus.Skipped)
+                continue;
+            if (control is not null && !Continue(control))
+            {
+                foreach (var remaining in items.Skip(index).Where(rest => rest.Status == ItemStatus.Queued))
+                {
+                    remaining.Status = ItemStatus.Cancelled;
+                    remaining.Error = "用户取消，尚未处理。";
+                }
+                break;
+            }
+            progress?.Invoke(index, items.Count, DisplayName(item));
+            item.Status = ItemStatus.Pending;
+            Store.Save(record, index);
+            try
+            {
+                perform(record, index, item);
+                item.Status = OpStatus.Done;
+                item.Stage = "done";
+                if (item.Op is not OpKind.Purge && Files.Exists(item.Target))
+                    item.TargetSignature = Files.Signature(item.Target);
+            }
+            catch (Exception exception) when (Errors.IsExpected(exception))
+            {
+                Settle(item, exception);
+            }
+            Store.Save(record, index);
+            progress?.Invoke(index + 1, items.Count, DisplayName(item));
+        }
+        record.Status = StatusOf(record);
+        Store.Save(record);
+        return record;
+    }
+
+    /// <summary>
+    /// 一项操作出错（或中断）后，按磁盘现状判断它到底做到了哪一步：已完成、没做成（清理自己的临时文件），
+    /// 还是两处都有、需要人工核对。
+    /// </summary>
+    private void Settle(TaskItem item, Exception? exception)
+    {
+        var error = exception is null ? "上次操作中断，" : "";
+        string Text(string fallback) => exception is null ? error + fallback : Errors.Text(exception);
+        switch (item.Op)
+        {
+            case OpKind.NewFolder or OpKind.NewFile:
+                if (exception is null && Files.Exists(item.Target))
+                    Done(item);
+                else
+                    Fail(item, Text("没有建成。"));
+                break;
+            case OpKind.Purge:
+                if (!Files.Exists(item.Source))
+                {
+                    if (item.RecycleId is not null)
+                        Recycle.Remove(item.RecycleId);
+                    Done(item);
+                }
+                else
+                {
+                    Fail(item, Text("没有删除。"));
+                }
+                break;
+            case OpKind.Copy:
+                if (item.Stage is "published" && Files.Exists(item.Target))
+                {
+                    Done(item);
+                }
+                else
+                {
+                    RemoveOwnPartial(item);
+                    Fail(item, Text("没有复制完成，已清理未完成的副本。"));
+                }
+                break;
+            default:
+                // 移动、改名、删除到回收区、恢复：都是把 Source 挪到 Target。
+                var sourceExists = Files.Exists(item.Source);
+                var targetExists = item.Target.Length > 0 && Files.Exists(item.Target);
+                if (sourceExists && targetExists && Paths.Same(item.Source, item.Target))
+                {
+                    // 只改大小写的改名：两边是同一个文件，看名称现在是哪一个。
+                    var actual = new DirectoryInfo(Path.GetDirectoryName(item.Target)!).EnumerateFileSystemInfos(Path.GetFileName(item.Target)).FirstOrDefault()?.Name;
+                    if (actual == Path.GetFileName(item.Target))
+                        Done(item);
+                    else
+                        Fail(item, Text("没有改名。"));
+                }
+                else if (!sourceExists && targetExists)
+                {
+                    Done(item);
+                }
+                else if (sourceExists && !targetExists)
+                {
+                    RemoveOwnPartial(item);
+                    Fail(item, Text("原文件保留，可以重试。"));
+                }
+                else if (sourceExists && targetExists)
+                {
+                    item.Status = ItemStatus.NeedsAttention;
+                    item.Error = Text("两处都有内容，均已保留，请核对。");
+                }
+                else
+                {
+                    item.Status = ItemStatus.NeedsAttention;
+                    item.Error = Text("两处都找不到，请检查磁盘是否已断开。");
+                }
+                if (item.Op == OpKind.Delete && item.RecycleId is not null)
+                {
+                    // 回收区清单要和磁盘一致：移进去了就要有条目，没移进去就不能有。
+                    if (item.Status == OpStatus.Done)
+                        EnsureRecycleEntry(item);
+                    else if (item.Status == ItemStatus.Failed)
+                        Recycle.Remove(item.RecycleId);
+                }
+                if (item.Op == OpKind.Restore && item.Status == OpStatus.Done && item.RecycleId is not null)
+                    Recycle.Remove(item.RecycleId);
+                break;
+        }
+
+        void Done(TaskItem done)
+        {
+            done.Status = OpStatus.Done;
+            done.Stage = "done";
+            done.Error = exception is null ? "已核对中断的操作。" : "";
+            if (done.Target.Length > 0 && Files.Exists(done.Target))
+                done.TargetSignature = Files.Signature(done.Target);
+        }
+
+        static void Fail(TaskItem failed, string message)
+        {
+            failed.Status = ItemStatus.Failed;
+            failed.Error = message;
+        }
+    }
+
+    public static string StatusOf(TaskRecord record)
+    {
+        var states = record.Items.Select(item => item.Status).ToHashSet();
+        if (states.Overlaps([ItemStatus.Pending, ItemStatus.Queued]))
+            return "interrupted";
+        if (states.Contains(ItemStatus.NeedsAttention))
+            return "needs_attention";
+        var acted = states.Where(state => state is not OpStatus.Skipped).ToHashSet();
+        if (acted.Count == 0)
+            return "skipped";
+        if (acted.SetEquals([ItemStatus.Undone]))
+            return "undone";
+        if (acted.Contains(ItemStatus.Failed) || acted.Contains(ItemStatus.Cancelled))
+            return acted.Overlaps([OpStatus.Done, ItemStatus.Undone]) ? "partial" : "failed";
+        return "completed";
+    }
+
+    // ── 具体动作 ─────────────────────────────────────────────
+
+    private TaskRecord Transfer(string kind, IEnumerable<string> paths, string destination, Collision collision,
+        Action<int, int, string>? progress, TaskControl? control, PhaseCallback? phase)
+    {
+        var folder = ExistingFolder(destination);
+        var reserved = new HashSet<string>();
+        var items = new List<TaskItem>();
+        foreach (var path in Distinct(paths))
+        {
+            var isFolder = Directory.Exists(path);
+            var name = Path.GetFileName(path);
+            var item = Item(kind, path, Path.Combine(folder, name), isFolder);
+            items.Add(item);
+            if (!Files.Exists(path))
+            {
+                Skip(item, "已经不存在。");
+                continue;
+            }
+            if (isFolder && !Files.IsLink(path) && Paths.IsRelativeTo(folder, path))
+            {
+                Skip(item, "不能把文件夹放进它自己里面。");
+                continue;
+            }
+            if (kind == OpKind.Move && Paths.Same(Path.GetDirectoryName(path)!, folder))
+            {
+                Skip(item, "已经在这个文件夹里。");
+                continue;
+            }
+            if (Files.Exists(item.Target) || reserved.Contains(item.Target.ToLowerInvariant()))
+            {
+                if (collision == Collision.Skip)
+                {
+                    Skip(item, "目标位置已有同名项，已跳过。");
+                    continue;
+                }
+                item.Target = Files.FreeTarget(folder, name, reserved, out _);
+                item.Conflict = "重名，已编号";
+            }
+            else
+            {
+                reserved.Add(item.Target.ToLowerInvariant());
+            }
+            item.Signature = Files.Signature(path);
+        }
+        return Run(kind, folder, items, (record, index, item) =>
+        {
+            // 预览之后源头又被改过：不动它。
+            if (item.Folder != true && !Files.SameSignature(Files.Signature(item.Source), item.Signature))
+                throw new GuixuException("文件在操作开始后发生了变化，未处理。");
+            if (Files.Exists(item.Target))
+                throw Errors.Exists(item.Target);
+            if (kind == OpKind.Move)
+                MoveEntry(record, index, item.Source, item.Target, phase);
+            else
+                CopyEntry(record, index, item.Source, item.Target, phase);
+        }, progress, control);
+    }
+
+    /// <summary>
+    /// 把文件或文件夹从 source 挪到 target（target 不能已存在）。同盘直接改位置；跨盘时文件走整理引擎的复制核对流程，
+    /// 文件夹先整个复制到目标旁边的临时文件夹、逐个文件核对，再改名发布，最后删除源文件夹。
+    /// </summary>
+    private void MoveEntry(TaskRecord record, int index, string source, string target, PhaseCallback? phase)
+    {
+        var context = Context(record, index, phase);
+        if (Files.IsLink(source))
+        {
+            try
+            {
+                _ops.RenameExclusive(source, target);
+            }
+            catch (CrossVolumeException)
+            {
+                throw new GuixuException("链接不能跨盘移动。");
+            }
+            return;
+        }
+        if (!Directory.Exists(source))
+        {
+            _ops.MoveExclusive(source, target, context);
+            return;
+        }
+        try
+        {
+            _ops.RenameExclusive(source, target);
+        }
+        catch (CrossVolumeException)
+        {
+            RefuseLinksInside(source);
+            var temporary = Temporary(target, context.Token);
+            context.Journal("copying", temporary);
+            CopyTree(source, temporary, context);
+            context.Journal("verified", temporary);
+            _ops.RenameExclusive(temporary, target);
+            context.Journal("published", temporary);
+            _ops.DeleteTree(source);
+            context.Journal("source_removed", temporary);
+        }
+    }
+
+    private void CopyEntry(TaskRecord record, int index, string source, string target, PhaseCallback? phase)
+    {
+        if (Files.IsLink(source))
+            throw new GuixuException("链接没有复制。");
+        var context = Context(record, index, phase);
+        var temporary = Temporary(target, context.Token);
+        context.Journal("copying", temporary);
+        if (Directory.Exists(source))
+        {
+            RefuseLinksInside(source);
+            CopyTree(source, temporary, context);
+        }
+        else
+        {
+            _ops.CopyFileVerified(source, temporary, context);
+        }
+        context.Journal("verified", temporary);
+        _ops.RenameExclusive(temporary, target);
+        context.Journal("published", temporary);
+    }
+
+    /// <summary>逐个文件复制整个文件夹并核对；任何一个文件出错都删掉已经复制的部分。</summary>
+    private void CopyTree(string source, string destination, TransferContext context)
+    {
+        if (Files.Exists(destination))
+            throw Errors.Exists(destination);
+        try
+        {
+            CopyTreeInto(source, destination, context);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+            try
+            {
+                if (Directory.Exists(destination))
+                    _ops.DeleteTree(destination);
+            }
+            catch (Exception cleanup) when (Errors.IsExpected(cleanup))
+            {
+            }
+            throw;
+        }
+    }
+
+    private void CopyTreeInto(string source, string destination, TransferContext context)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source))
+            _ops.CopyFileVerified(file, Path.Combine(destination, Path.GetFileName(file)), context);
+        foreach (var folder in Directory.EnumerateDirectories(source))
+            CopyTreeInto(folder, Path.Combine(destination, Path.GetFileName(folder)), context);
+        Directory.SetLastWriteTimeUtc(destination, Directory.GetLastWriteTimeUtc(source));
+    }
+
+    /// <summary>跨盘移动或复制文件夹时，里面的链接没有安全的处理办法（跟随会复制别处的内容，不跟随会丢失），所以整体拒绝。</summary>
+    private static void RefuseLinksInside(string folder)
+    {
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false };
+        if (new DirectoryInfo(folder).EnumerateFileSystemInfos("*", options).Any(entry => (entry.Attributes & FileAttributes.ReparsePoint) != 0))
+            throw new GuixuException("文件夹里有链接，跨盘移动或复制时没有处理。");
+    }
+
+    private void MoveToRecycle(TaskRecord record, int index, TaskItem item)
+    {
+        var (slot, id) = Recycle.NewSlot(item.Source);
+        item.RecycleId = id;
+        item.Target = Path.Combine(slot, Path.GetFileName(item.Source));
+        // 先登记条目再移动：中断后核对时按磁盘现状决定留下还是去掉这个条目。
+        Recycle.Add(EntryFor(item, record.Id, RecycleArea.SizeOf(item.Source)));
+        Store.Save(record, index);
+        MoveEntry(record, index, item.Source, item.Target, null);
+    }
+
+    /// <summary>把 path 放进回收区并返回条目（撤销复制、撤销恢复时用）。</summary>
+    private RecycleEntry RecycleEntryFor(TaskRecord record, int index, string path)
+    {
+        var (slot, id) = Recycle.NewSlot(path);
+        var stored = Path.Combine(slot, Path.GetFileName(path));
+        var entry = new RecycleEntry
+        {
+            Id = id, OriginalPath = path, StoredPath = stored, Name = Path.GetFileName(path), Folder = Directory.Exists(path),
+            Size = RecycleArea.SizeOf(path), Deleted = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0, TaskId = record.Id,
+        };
+        Recycle.Add(entry);
+        try
+        {
+            MoveEntry(record, index, path, stored, null);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+            if (Files.Exists(path) && !Files.Exists(stored))
+                Recycle.Remove(id);
+            throw;
+        }
+        return entry;
+    }
+
+    private void EnsureRecycleEntry(TaskItem item)
+    {
+        if (Recycle.Get(item.RecycleId!) is null)
+            Recycle.Add(EntryFor(item, null, RecycleArea.SizeOf(item.Target)));
+    }
+
+    private static RecycleEntry EntryFor(TaskItem item, string? taskId, long size) => new()
+    {
+        Id = item.RecycleId!, OriginalPath = item.Source, StoredPath = item.Target, Name = Path.GetFileName(item.Source),
+        Folder = item.Folder == true, Size = size, Deleted = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0, TaskId = taskId,
+    };
+
+    private void DeleteForever(string path)
+    {
+        if (Directory.Exists(path) && !Files.IsLink(path))
+            _ops.DeleteTree(path);
+        else if (Directory.Exists(path))
+            Directory.Delete(path);
+        else
+            _ops.Delete(path);
+    }
+
+    /// <summary>只清理这一项自己留下的临时文件或文件夹，同目录下别的 .part 不动。</summary>
+    private void RemoveOwnPartial(TaskItem item)
+    {
+        var temporary = item.Temporary;
+        if (string.IsNullOrEmpty(temporary) || string.IsNullOrEmpty(item.TransferToken))
+            return;
+        if (Path.GetFileName(temporary) != $".guixu-{item.TransferToken}.part")
+            return;
+        try
+        {
+            if (Directory.Exists(temporary))
+                _ops.DeleteTree(temporary);
+            else if (File.Exists(temporary))
+                _ops.Delete(temporary);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+        }
+    }
+
+    // ── 小工具 ───────────────────────────────────────────────
+
+    private string? Template(string extension)
+    {
+        if (extension.Length == 0 || !Directory.Exists(TemplatesFolder))
+            return null;
+        return Directory.EnumerateFiles(TemplatesFolder).FirstOrDefault(file => Files.Extension(Path.GetFileName(file)) == extension);
+    }
+
+    private static string Temporary(string target, string token) => Path.Combine(Path.GetDirectoryName(target)!, $".guixu-{token}.part");
+
+    private TransferContext Context(TaskRecord record, int index, PhaseCallback? phase)
+    {
+        var item = record.Items[index];
+        var token = Guid.NewGuid().ToString("N");
+        item.TransferToken = token;
+        return new TransferContext(token, (stage, temporary) =>
+        {
+            item.Stage = stage;
+            item.Temporary = temporary;
+            Store.Save(record, index);
+        }, phase, digest => item.Digest = digest);
+    }
+
+    /// <summary>文件比完整签名（大小、时间、身份）；文件夹只比身份，里面的内容变了也算同一个文件夹。</summary>
+    private static bool SameEntry(string path, long[]? expected, bool folder)
+    {
+        if (expected is null || expected.Length != 4)
+            return false;
+        var stat = Files.Stat(path);
+        if (folder)
+            return stat.IsDirectory && stat.Device == expected[2] && stat.FileId == expected[3];
+        return !stat.IsDirectory && Files.SameSignature(stat.Signature, expected);
+    }
+
+    private static TaskItem Item(string op, string source, string target, bool folder, long[]? signature = null) => new()
+    {
+        Op = op, Source = source, Target = target, Folder = folder, Signature = signature ?? [], Status = ItemStatus.Queued,
+    };
+
+    private static TaskItem Skip(TaskItem item, string reason)
+    {
+        item.Status = OpStatus.Skipped;
+        item.Error = reason;
+        return item;
+    }
+
+    private static string DisplayName(TaskItem item) =>
+        Path.GetFileName(item.Source.Length > 0 ? item.Source : item.Target);
+
+    private static IEnumerable<string> Distinct(IEnumerable<string> paths) =>
+        paths.Select(path => Path.GetFullPath(path).TrimEnd('\\')).DistinctBy(path => path.ToLowerInvariant());
+
+    private static string ExistingFolder(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (!Directory.Exists(full))
+            throw new GuixuException($"文件夹不存在：{full}");
+        return full;
+    }
+
+    private static string ExistingEntry(string path)
+    {
+        var full = Path.GetFullPath(path).TrimEnd('\\');
+        if (!Files.Exists(full))
+            throw new GuixuException($"文件或文件夹不存在：{full}");
+        return full;
+    }
+
+    private static bool Continue(TaskControl control)
+    {
+        try
+        {
+            control.Checkpoint();
+            return true;
+        }
+        catch (TaskCancelledException)
+        {
+            return false;
+        }
+    }
+}

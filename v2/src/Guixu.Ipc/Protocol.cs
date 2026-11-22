@@ -54,6 +54,97 @@ public static class Methods
     public const string IndexRescan = "index.rescan";
 }
 
+/// <summary>文件操作类请求。全部经后台服务的统一操作引擎执行，一次一个，都可以撤销（彻底删除除外）。</summary>
+public static class OpMethods
+{
+    /// <summary>parent，name 可省（默认“新建文件夹”）。</summary>
+    public const string NewFolder = "op.newFolder";
+    /// <summary>parent，name。</summary>
+    public const string NewFile = "op.newFile";
+    /// <summary>path，name。</summary>
+    public const string Rename = "op.rename";
+    /// <summary>paths，destination，collision 可省（keep_both | skip）。</summary>
+    public const string Move = "op.move";
+    public const string Copy = "op.copy";
+    /// <summary>paths：删除到回收区。</summary>
+    public const string Delete = "op.delete";
+    /// <summary>paths：彻底删除，不能撤销。界面必须先单独确认。</summary>
+    public const string Purge = "op.purge";
+    /// <summary>taskId 可省：省略时撤销最近一条还能撤销的操作。</summary>
+    public const string Undo = "op.undo";
+    /// <summary>最近的操作记录。</summary>
+    public const string History = "op.history";
+    /// <summary>text 可省：回收区清单。</summary>
+    public const string RecycleList = "recycle.list";
+    /// <summary>ids。</summary>
+    public const string RecycleRestore = "recycle.restore";
+    /// <summary>ids：从回收区彻底删除；不给 ids 时清空回收区。</summary>
+    public const string RecyclePurge = "recycle.purge";
+
+    public static bool IsMutation(string method) => method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge;
+}
+
+public sealed class OpRequest
+{
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("destination")] public string? Destination { get; set; }
+    [JsonPropertyName("parent")] public string? Parent { get; set; }
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("ids")] public List<string>? Ids { get; set; }
+    [JsonPropertyName("taskId")] public string? TaskId { get; set; }
+    [JsonPropertyName("collision")] public string? Collision { get; set; }
+    [JsonPropertyName("text")] public string? Text { get; set; }
+}
+
+public sealed class OpItemDto
+{
+    [JsonPropertyName("op")] public string Op { get; set; } = "";
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class OpReply
+{
+    [JsonPropertyName("taskId")] public string TaskId { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    /// <summary>一句话结果，界面直接显示。</summary>
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("items")] public List<OpItemDto> Items { get; set; } = [];
+    /// <summary>这条记录现在还能不能撤销。</summary>
+    [JsonPropertyName("undoable")] public bool Undoable { get; set; }
+}
+
+public sealed class OpHistoryEntry
+{
+    [JsonPropertyName("taskId")] public string TaskId { get; set; } = "";
+    [JsonPropertyName("time")] public string Time { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("undoable")] public bool Undoable { get; set; }
+}
+
+public sealed class RecycleEntryDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("original")] public string Original { get; set; } = "";
+    [JsonPropertyName("folder")] public bool Folder { get; set; }
+    [JsonPropertyName("size")] public long Size { get; set; }
+    /// <summary>删除时间（Unix 秒）。</summary>
+    [JsonPropertyName("deleted")] public double Deleted { get; set; }
+}
+
+public sealed class RecycleReply
+{
+    [JsonPropertyName("entries")] public List<RecycleEntryDto> Entries { get; set; } = [];
+    [JsonPropertyName("totalSize")] public long TotalSize { get; set; }
+}
+
 public sealed class SearchRequest
 {
     /// <summary>搜索条里的原始输入，词和筛选写法都在里面。</summary>
@@ -122,6 +213,10 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(SearchReply))]
 [JsonSerializable(typeof(PathRequest))]
 [JsonSerializable(typeof(IndexStatus))]
+[JsonSerializable(typeof(OpRequest))]
+[JsonSerializable(typeof(OpReply))]
+[JsonSerializable(typeof(List<OpHistoryEntry>))]
+[JsonSerializable(typeof(RecycleReply))]
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 public sealed partial class IpcJson : JsonSerializerContext
 {

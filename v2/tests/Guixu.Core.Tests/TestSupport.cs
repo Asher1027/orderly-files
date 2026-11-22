@@ -53,13 +53,22 @@ public sealed class HookOps : FileOps
     public Action<string>? BeforeDelete;
     public Action<string>? AfterDelete;
     public Action<string>? BeforeDigest;
+    /// <summary>让改名对文件和文件夹都报“不在同一个盘”，走跨盘流程；自己的临时文件发布时照常改名。</summary>
+    public bool ForceCrossVolume;
+    public Action<string>? BeforeDeleteTree;
 
     public void Reset()
     {
-        ForceCopy = false;
+        ForceCopy = ForceCrossVolume = false;
         AfterMove = AfterRename = null;
         Copy = null;
-        BeforeDelete = AfterDelete = BeforeDigest = null;
+        BeforeDelete = AfterDelete = BeforeDigest = BeforeDeleteTree = null;
+    }
+
+    public override void DeleteTree(string path)
+    {
+        BeforeDeleteTree?.Invoke(path);
+        base.DeleteTree(path);
     }
 
     public override string Digest(string path, TransferContext? context)
@@ -79,6 +88,8 @@ public sealed class HookOps : FileOps
 
     public override void RenameExclusive(string source, string target)
     {
+        if (ForceCrossVolume && !Path.GetFileName(source).StartsWith(".guixu-", StringComparison.Ordinal))
+            throw new CrossVolumeException("simulated: not the same device");
         base.RenameExclusive(source, target);
         AfterRename?.Invoke(source, target);
     }

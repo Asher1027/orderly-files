@@ -55,7 +55,82 @@ public class FileOps
         }
     }
 
-    public virtual void Delete(string path) => File.Delete(path);
+    public virtual void Delete(string path)
+    {
+        // 只读文件也要能删（彻底删除、清理自己的临时文件）。
+        var attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+        File.Delete(path);
+    }
+
+    /// <summary>删除整个文件夹，包括只读文件。目录链接只删链接本身，不进入链接指向的地方。</summary>
+    public virtual void DeleteTree(string path)
+    {
+        var folder = new DirectoryInfo(path);
+        if (folder.LinkTarget is null)
+        {
+            foreach (var entry in folder.EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false }))
+            {
+                if ((entry.Attributes & FileAttributes.ReadOnly) != 0)
+                    entry.Attributes &= ~FileAttributes.ReadOnly;
+            }
+        }
+        if ((folder.Attributes & FileAttributes.ReadOnly) != 0)
+            folder.Attributes &= ~FileAttributes.ReadOnly;
+        folder.Delete(recursive: true);
+    }
+
+    /// <summary>
+    /// 复制一个文件到一个尚不存在的位置：复制时计算摘要，落盘后读回副本核对，再确认源文件在复制期间没有变。
+    /// 不删除源文件。失败时删掉写了一半的副本。返回内容摘要。
+    /// </summary>
+    public string CopyFileVerified(string source, string target, TransferContext? context)
+    {
+        var before = Files.Signature(source);
+        var name = Path.GetFileName(source);
+        var created = false;
+        try
+        {
+            string copied;
+            using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, BlockSize, FileOptions.SequentialScan))
+            using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, BlockSize))
+            using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            {
+                created = true;
+                long completed = 0;
+                CopyBlocks(input, output, block =>
+                {
+                    hasher.AppendData(block);
+                    completed += block.Length;
+                    context?.Phase?.Invoke("复制", completed, before[0], name);
+                });
+                output.Flush(flushToDisk: true);
+                copied = Convert.ToHexStringLower(hasher.GetHashAndReset());
+            }
+            var verified = Digest(target, context);
+            if (copied != verified || !Files.SameSignature(Files.Signature(source), before))
+                throw new GuixuException("复制期间源文件发生变化，已放弃这份副本。");
+            File.SetCreationTimeUtc(target, File.GetCreationTimeUtc(source));
+            File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(source));
+            return copied;
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+            if (created)
+            {
+                try
+                {
+                    if (File.Exists(target))
+                        Delete(target);
+                }
+                catch (Exception cleanup) when (Errors.IsExpected(cleanup))
+                {
+                }
+            }
+            throw;
+        }
+    }
 
     public virtual string Digest(string path, TransferContext? context)
     {

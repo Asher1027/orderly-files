@@ -8,9 +8,11 @@ namespace Guixu.Ipc;
 /// 后台服务的管道服务端。它持有唯一的操作引擎；界面进程的所有改动请求都从这里进入。
 /// 当前是阶段 0 的骨架：握手、查询记录、退出。操作类请求在阶段 1 加入。
 /// </summary>
-public sealed class AgentServer(Organizer organizer, string pipeName, string version, int recovered, IndexHost? index = null)
+public sealed class AgentServer(Organizer organizer, string pipeName, string version, int recovered, IndexHost? index = null, OperationEngine? operations = null)
 {
     private readonly CancellationTokenSource _stop = new();
+    // 改动磁盘的请求一次只执行一个：多个界面窗口同时操作同一批文件时不会互相踩到。
+    private readonly SemaphoreSlim _mutation = new(1, 1);
 
     public string PipeName { get; } = pipeName;
 
@@ -89,6 +91,8 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 Methods.Shutdown => request.Reply(),
                 Methods.Search or Methods.SearchUsed or Methods.IndexStatus or Methods.IndexAddRoot or Methods.IndexRemoveRoot or Methods.IndexRescan
                     => HandleIndex(request),
+                _ when request.Method.StartsWith("op.", StringComparison.Ordinal) || request.Method.StartsWith("recycle.", StringComparison.Ordinal)
+                    => HandleOperation(request),
                 _ => request.Fail($"未知请求：{request.Method}"),
             };
         }
@@ -101,6 +105,81 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
             return request.Fail("请求内容格式无效。");
         }
     }
+
+    private IpcMessage HandleOperation(IpcMessage request)
+    {
+        if (operations is null)
+            return request.Fail("后台服务没有启用文件操作。");
+        var args = request.Payload?.Deserialize(IpcJson.Default.OpRequest) ?? new OpRequest();
+        List<string> Paths() => args.Paths is { Count: > 0 } paths ? paths : throw new GuixuException("没有给出要处理的文件。");
+        string Required(string? value, string what) => string.IsNullOrWhiteSpace(value) ? throw new GuixuException($"没有给出{what}。") : value;
+        var collision = args.Collision == "skip" ? Collision.Skip : Collision.KeepBoth;
+
+        switch (request.Method)
+        {
+            case OpMethods.History:
+                return request.Reply(IpcJson.Element(operations.History().Take(200).Select(record => new OpHistoryEntry
+                {
+                    TaskId = record.Id, Time = record.Time, Kind = record.Kind ?? "", Status = record.Status ?? "",
+                    Message = OpSummary.Describe(record), Undoable = OperationEngine.Undoable(record),
+                }).ToList(), IpcJson.Default.ListOpHistoryEntry));
+            case OpMethods.RecycleList:
+                return request.Reply(IpcJson.Element(new RecycleReply
+                {
+                    Entries = [.. operations.Recycle.List(args.Text).Select(entry => new RecycleEntryDto
+                    {
+                        Id = entry.Id, Name = entry.Name, Original = entry.OriginalPath, Folder = entry.Folder, Size = entry.Size, Deleted = entry.Deleted,
+                    })],
+                    TotalSize = operations.Recycle.TotalSize,
+                }, IpcJson.Default.RecycleReply));
+        }
+        if (!OpMethods.IsMutation(request.Method))
+            return request.Fail($"未知请求：{request.Method}");
+
+        _mutation.Wait();
+        try
+        {
+            if (request.Method == OpMethods.Undo)
+            {
+                var record = args.TaskId is null
+                    ? operations.History().FirstOrDefault(OperationEngine.Undoable) ?? throw new GuixuException("没有可以撤销的操作。")
+                    : operations.Find(args.TaskId) ?? throw new GuixuException("找不到这条操作记录。");
+                var result = operations.Undo(record);
+                var reply = ReplyFor(record);
+                reply.Message = result.Errors.Count == 0
+                    ? $"已撤销{OpKind.Label(record.Kind)}"
+                    : $"已撤销 {result.Restored} 项；{result.Errors.Count} 项保留：{result.Errors[0]}";
+                return request.Reply(IpcJson.Element(reply, IpcJson.Default.OpReply));
+            }
+            var done = request.Method switch
+            {
+                OpMethods.NewFolder => operations.NewFolder(Required(args.Parent, "所在文件夹"), args.Name),
+                OpMethods.NewFile => operations.NewFile(Required(args.Parent, "所在文件夹"), Required(args.Name, "文件名")),
+                OpMethods.Rename => operations.Rename(Required(args.Path, "要重命名的项目"), Required(args.Name, "新名称")),
+                OpMethods.Move => operations.Move(Paths(), Required(args.Destination, "目标文件夹"), collision),
+                OpMethods.Copy => operations.Copy(Paths(), Required(args.Destination, "目标文件夹"), collision),
+                OpMethods.Delete => operations.Delete(Paths()),
+                OpMethods.Purge => operations.Purge(Paths()),
+                OpMethods.RecycleRestore => operations.Restore(args.Ids is { Count: > 0 } ids ? ids : throw new GuixuException("没有给出要恢复的项目。")),
+                _ => operations.PurgeRecycled(args.Ids is { Count: > 0 } purge ? purge : [.. operations.Recycle.List().Select(entry => entry.Id)]),
+            };
+            return request.Reply(IpcJson.Element(ReplyFor(done), IpcJson.Default.OpReply));
+        }
+        finally
+        {
+            _mutation.Release();
+        }
+    }
+
+    private static OpReply ReplyFor(TaskRecord record) => new()
+    {
+        TaskId = record.Id, Kind = record.Kind ?? "", Status = record.Status ?? "", Message = OpSummary.Describe(record),
+        Undoable = OperationEngine.Undoable(record),
+        Items = [.. record.Items.Select(item => new OpItemDto
+        {
+            Op = item.Op ?? "", Source = item.Source, Target = item.Target, Status = item.Status, Error = item.Error.Length > 0 ? item.Error : null,
+        })],
+    };
 
     private IpcMessage HandleIndex(IpcMessage request)
     {

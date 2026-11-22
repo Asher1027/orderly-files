@@ -54,6 +54,11 @@ public sealed class TaskItem
     [JsonPropertyName("restored_signature"), JsonConverter(typeof(SignatureConverter))] public long[]? RestoredSignature { get; set; }
     [JsonPropertyName("recovery_state")] public string? RecoveryState { get; set; }
     [JsonPropertyName("catalog_id")] public long? CatalogId { get; set; }
+    /// <summary>统一操作引擎的操作类型（见 <see cref="OpKind"/>）；1.4.0 的整理记录里没有这一项。</summary>
+    [JsonPropertyName("op")] public string? Op { get; set; }
+    [JsonPropertyName("folder")] public bool? Folder { get; set; }
+    /// <summary>删除时放进回收区的条目编号。</summary>
+    [JsonPropertyName("recycle_id")] public string? RecycleId { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
 
     public static TaskItem FromRow(PlanRow row) => new()
@@ -77,6 +82,8 @@ public sealed class TaskRecord
     [JsonPropertyName("root")] public string Root { get; set; } = "";
     [JsonPropertyName("status")] public string? Status { get; set; }
     [JsonPropertyName("retry_of")] public string? RetryOf { get; set; }
+    /// <summary>统一操作引擎的记录类型（见 <see cref="OpKind"/>）；整理任务没有这一项。</summary>
+    [JsonPropertyName("kind")] public string? Kind { get; set; }
     [JsonPropertyName("skipped_items")] public List<SkippedItem>? SkippedItems { get; set; }
     [JsonPropertyName("items")] public List<TaskItem> Items { get; set; } = [];
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
