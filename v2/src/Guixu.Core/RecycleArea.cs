@@ -59,14 +59,17 @@ public sealed class RecycleArea
         return Path.Combine(root, FolderName, identity.User?.Value ?? Environment.UserName);
     }
 
-    /// <summary>为一个要删除的项目准备存放位置：与它同盘的回收区里一个新的空文件夹。返回该文件夹和条目编号。</summary>
-    public (string Slot, string Id) NewSlot(string path)
+    /// <summary>
+    /// 为一个要删除的项目准备存放位置：与它同盘的回收区里一个新的空文件夹。返回该文件夹和条目编号。
+    /// 给出 id 时沿用它（撤销“恢复”时放回原来的条目，让那次删除仍然可以撤销）。
+    /// </summary>
+    public (string Slot, string Id) NewSlot(string path, string? id = null)
     {
         var folder = _locate(path);
         try
         {
             EnsureFolder(folder);
-            var id = Guid.NewGuid().ToString("N");
+            id ??= Guid.NewGuid().ToString("N");
             var slot = Path.Combine(folder, id);
             Directory.CreateDirectory(slot);
             return (slot, id);

@@ -234,13 +234,29 @@ public sealed class OperationEngine
     /// <summary>撤销最近一条还能撤销的操作（Ctrl+Z）。</summary>
     public UndoResult UndoLatest()
     {
-        var record = History().FirstOrDefault(Undoable)
+        var record = History().FirstOrDefault(CanUndo)
             ?? throw new GuixuException("没有可以撤销的操作。");
         return Undo(record);
     }
 
+    /// <summary>只看记录本身：不是彻底删除，并且还有已完成、没撤销过的项。</summary>
     public static bool Undoable(TaskRecord record) =>
         record.Kind != OpKind.Purge && record.Items.Any(item => item.Status == OpStatus.Done);
+
+    /// <summary>
+    /// 在 <see cref="Undoable"/> 之外再看现状：操作的结果还在不在。删除记录看回收区里的条目（可能已经恢复或清掉），
+    /// 其他记录看结果路径（可能之后又被改名、移走或删除）。一项都不在时撤销没有意义：Ctrl+Z 跳过它，时间线上也不显示“撤销”。
+    /// 只抽查前 20 项，大批量的记录也不会拖慢时间线。
+    /// </summary>
+    public bool CanUndo(TaskRecord record)
+    {
+        if (!Undoable(record))
+            return false;
+        var done = record.Items.Where(item => item.Status == OpStatus.Done).Take(20);
+        return record.Kind == OpKind.Delete
+            ? done.Any(item => item.RecycleId is { } id && Recycle.Get(id) is not null)
+            : done.Any(item => item.Target.Length == 0 || Files.Exists(item.Target));
+    }
 
     /// <summary>
     /// 撤销一条操作记录里已完成的各项，按相反顺序。某一项的现状与记录对不上时（被改过、原位置被占用）
@@ -328,7 +344,8 @@ public sealed class OperationEngine
                     throw new GuixuException("已不在恢复后的位置。");
                 if (!SameEntry(item.Target, item.TargetSignature, item.Folder == true))
                     throw new GuixuException("恢复之后已被修改，保留现状。");
-                item.RecycleId = RecycleEntryFor(record, index, item.Target).Id;
+                // 放回原来的回收区条目：当初那次删除又可以撤销了，Ctrl+Z 一步步退回去的结果和直觉一致。
+                item.RecycleId = RecycleEntryFor(record, index, item.Target, item.RecycleId).Id;
                 break;
             default:
                 throw new GuixuException("这一项不能撤销。");
@@ -719,10 +736,10 @@ public sealed class OperationEngine
         MoveEntry(record, index, item.Source, item.Target, null);
     }
 
-    /// <summary>把 path 放进回收区并返回条目（撤销复制、撤销恢复时用）。</summary>
-    private RecycleEntry RecycleEntryFor(TaskRecord record, int index, string path)
+    /// <summary>把 path 放进回收区并返回条目（撤销复制、撤销恢复时用）。reuseId 不为空且回收区里没有这一条时沿用它。</summary>
+    private RecycleEntry RecycleEntryFor(TaskRecord record, int index, string path, string? reuseId = null)
     {
-        var (slot, id) = Recycle.NewSlot(path);
+        var (slot, id) = Recycle.NewSlot(path, reuseId is not null && Recycle.Get(reuseId) is null ? reuseId : null);
         var stored = Path.Combine(slot, Path.GetFileName(path));
         var entry = new RecycleEntry
         {

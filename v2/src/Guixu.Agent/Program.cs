@@ -3,10 +3,13 @@ using Guixu.Agent.Shell;
 using Guixu.Core;
 using Guixu.Ipc;
 
-// 归序后台服务（阶段 0 骨架）。
+// 归序后台服务。界面的所有文件改动都经这里的统一操作引擎执行。
 //   Guixu.Agent                    启动服务，常驻
 //   Guixu.Agent --data <目录>      指定数据目录（默认 %LOCALAPPDATA%\Guixu2）
 //   Guixu.Agent --pipe <后缀>      在管道名后加后缀，供测试与多开使用
+//   Guixu.Agent --recycle <目录>   把回收区统一放到这个目录（测试用；默认是各磁盘根目录下的 .guixu-recycle）
+//   Guixu.Agent --call <请求名> [@参数.json | JSON]  向已运行的服务发任意请求，例如
+//                                  --call op.newFolder "{\"parent\":\"D:\\\\临时\"}"、--call op.undo、--call op.history
 //   Guixu.Agent --ping             连接已运行的服务并打印握手结果
 //   Guixu.Agent --stop             请求已运行的服务退出
 //   Guixu.Agent --import-legacy [目录]  导入 1.4.0 的数据（默认 %LOCALAPPDATA%\GuiyiOrganizer）；需先退出后台服务
@@ -107,7 +110,8 @@ if (args.Contains("--import-legacy"))
 
 // 以下几个选项是客户端：连上已运行的后台服务，发一个请求，打印结果后退出。
 (string Method, System.Text.Json.JsonElement? Payload)? clientRequest =
-    args.Contains("--stop") ? (Methods.Shutdown, null)
+    Option("--call") is { } method ? (method, CallPayload(Array.IndexOf(args, "--call") + 2))
+    : args.Contains("--stop") ? (Methods.Shutdown, null)
     : args.Contains("--ping") ? (Methods.Ping, null)
     : args.Contains("--index-status") ? (Methods.IndexStatus, null)
     : Option("--search") is { } searchText ? (Methods.Search, IpcJson.Element(new SearchRequest { Text = searchText, Limit = int.Parse(Option("--limit") ?? "10") }, IpcJson.Default.SearchRequest))
@@ -121,7 +125,7 @@ if (clientRequest is { } outgoing)
     {
         await using var client = await AgentClient.ConnectAsync(pipeName);
         var reply = await client.SendAsync(outgoing.Method, outgoing.Payload);
-        Console.WriteLine(reply.Error ?? reply.Payload?.GetRawText() ?? "ok");
+        Console.WriteLine(reply.Error ?? (reply.Payload is { } payload ? Readable(payload) : "ok"));
         return reply.Error is null ? 0 : 1;
     }
     catch (Exception exception) when (exception is TimeoutException or IOException)
@@ -129,6 +133,28 @@ if (clientRequest is { } outgoing)
         Console.Error.WriteLine("后台服务没有运行。");
         return 2;
     }
+}
+
+// --call 的参数：省略时不带参数；@文件 读取 JSON 文件；否则按 JSON 文本解析。
+System.Text.Json.JsonElement? CallPayload(int position)
+{
+    if (position >= args.Length || args[position].StartsWith("--", StringComparison.Ordinal))
+        return null;
+    var text = args[position].StartsWith('@') ? File.ReadAllText(args[position][1..]) : args[position];
+    using var document = System.Text.Json.JsonDocument.Parse(text);
+    return document.RootElement.Clone();
+}
+
+// 缩进并保留中文，命令行里可以直接读。
+static string Readable(System.Text.Json.JsonElement element)
+{
+    using var buffer = new MemoryStream();
+    using (var writer = new System.Text.Json.Utf8JsonWriter(buffer, new System.Text.Json.JsonWriterOptions
+    {
+        Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    }))
+        element.WriteTo(writer);
+    return System.Text.Encoding.UTF8.GetString(buffer.ToArray());
 }
 
 ProcessLock instance;
@@ -148,11 +174,15 @@ using (instance)
     var organizer = new Organizer(Path.Combine(dataDirectory, "history"));
     // 启动时先核对上次中断的操作，再开始接受请求。
     var recovered = organizer.Recover().Count;
+    // 文件操作：新建、重命名、移动、复制、删除到回收区及其撤销。同样先核对中断的操作。
+    var recycleOverride = Option("--recycle");
+    var operations = new OperationEngine(dataDirectory, recycleLocator: recycleOverride is null ? null : _ => recycleOverride);
+    recovered += operations.Recover().Count;
     // 全局搜索：装载上次的索引并开始监听变更。不在启动时重新扫描磁盘。
     var catalog = new Catalog(Path.Combine(dataDirectory, "catalog.sqlite3"));
     using var indexHost = new IndexHost(Path.Combine(dataDirectory, "search.sqlite3"), catalog: catalog);
     indexHost.Start();
-    var server = new AgentServer(organizer, pipeName, version, recovered, indexHost);
+    var server = new AgentServer(organizer, pipeName, version, recovered, indexHost, operations);
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;

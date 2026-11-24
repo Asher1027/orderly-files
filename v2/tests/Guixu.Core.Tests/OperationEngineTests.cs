@@ -386,14 +386,60 @@ public sealed class OperationEngineTests : IDisposable
         Assert.Throws<GuixuException>(() => _engine.UndoLatest());
 
         var b = Put(_work, "b.txt");
-        _engine.Delete([b]);
+        var delete = _engine.Delete([b]);
+        Assert.True(_engine.CanUndo(delete));
         var id = _engine.Recycle.List()[0].Id;
         var stored = _engine.Recycle.List()[0].StoredPath;
         Ok(_engine.PurgeRecycled([id]));
         Assert.False(File.Exists(stored));
         Assert.Empty(_engine.Recycle.List());
-        // 删除记录里那一项已无从恢复，撤销会说明原因而不是出错。
-        Assert.Contains("已经没有", _engine.UndoLatest().Errors[0]);
+        // 删除记录里那一项已无从恢复：Ctrl+Z 跳过它；直接撤销会说明原因而不是出错。
+        Assert.False(_engine.CanUndo(delete));
+        Assert.Throws<GuixuException>(() => _engine.UndoLatest());
+        Assert.Contains("已经没有", _engine.Undo(delete).Errors[0]);
+    }
+
+    [Fact]
+    public void Records_whose_results_are_gone_are_not_offered_for_undo()
+    {
+        var created = _engine.NewFile(_work, "新建文本文档.txt");
+        var file = created.Items[0].Target;
+        Assert.True(_engine.CanUndo(created));
+        var rename = _engine.Rename(file, "说明.txt");
+        // 新建的文件已经改名：那条“新建”不再显示撤销，Ctrl+Z 先撤销重命名。
+        Assert.False(_engine.CanUndo(created));
+        Assert.True(_engine.CanUndo(rename));
+        Assert.Equal(1, _engine.UndoLatest().Restored);
+        Assert.True(File.Exists(file));
+        // 改回原名后，新建又可以撤销了。
+        Assert.True(_engine.CanUndo(created));
+        Assert.Equal(1, _engine.UndoLatest().Restored);
+        Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public void Undo_steps_back_through_delete_restore_and_rename()
+    {
+        var a = Put(_work, "a.txt", "a");
+        _engine.Rename(a, "b.txt");
+        var b = At("b.txt");
+        var delete = _engine.Delete([b]);
+        _engine.Restore([_engine.Recycle.List()[0].Id]);
+        Assert.Equal("a", Read(b));
+        // 已经从回收区恢复，这条删除不再显示“撤销”。
+        Assert.False(_engine.CanUndo(delete));
+
+        // Ctrl+Z 依次撤销：恢复（放回回收区原来的条目）→ 删除 → 重命名。
+        Assert.Equal(1, _engine.UndoLatest().Restored);
+        Assert.False(File.Exists(b));
+        Assert.Single(_engine.Recycle.List());
+        Assert.True(_engine.CanUndo(delete));
+        Assert.Equal(1, _engine.UndoLatest().Restored);
+        Assert.Equal("a", Read(b));
+        Assert.Empty(_engine.Recycle.List());
+        Assert.Equal(1, _engine.UndoLatest().Restored);
+        Assert.Equal("a", Read(a));
+        Assert.Throws<GuixuException>(() => _engine.UndoLatest());
     }
 
     [Fact]

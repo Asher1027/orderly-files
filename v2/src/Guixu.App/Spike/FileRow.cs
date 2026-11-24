@@ -1,10 +1,10 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 
-namespace Guixu.App;
+namespace Guixu.App.Spike;
 
 /// <summary>列表里的一行。只保存显示需要的文本，图标按扩展名共用。</summary>
 public sealed class FileRow(string path, string name, bool isFolder, long size, DateTime modified) : INotifyPropertyChanged

@@ -19,7 +19,8 @@ public static class Glyph
         Library = "", Automation = "", History = "", Recycle = "", Settings = "",
         Accept = "", Cancel = "", Info = "", Warning = "", List = "", Grid = "",
         Pin = "", Open = "", Clock = "", Sort = "", Edit = "", ChevronRight = "",
-        ChevronDown = "", Close = "", Pause = "", Wand = "", Restore = "";
+        ChevronDown = "", Close = "", Pause = "", Wand = "", Restore = "",
+        Cut = "\uE8C6", NewFolder = "\uE8F4", Link = "\uE71B";
 }
 
 /// <summary>

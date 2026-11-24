@@ -6,7 +6,7 @@ namespace Guixu.Ipc;
 
 /// <summary>
 /// 后台服务的管道服务端。它持有唯一的操作引擎；界面进程的所有改动请求都从这里进入。
-/// 当前是阶段 0 的骨架：握手、查询记录、退出。操作类请求在阶段 1 加入。
+/// 请求分三类：握手与退出、全局搜索、文件操作（op.* 与 recycle.*，改动磁盘的一次只执行一个）。
 /// </summary>
 public sealed class AgentServer(Organizer organizer, string pipeName, string version, int recovered, IndexHost? index = null, OperationEngine? operations = null)
 {
@@ -121,7 +121,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 return request.Reply(IpcJson.Element(operations.History().Take(200).Select(record => new OpHistoryEntry
                 {
                     TaskId = record.Id, Time = record.Time, Kind = record.Kind ?? "", Status = record.Status ?? "",
-                    Message = OpSummary.Describe(record), Undoable = OperationEngine.Undoable(record),
+                    Message = OpSummary.Describe(record), Undoable = operations.CanUndo(record),
                 }).ToList(), IpcJson.Default.ListOpHistoryEntry));
             case OpMethods.RecycleList:
                 return request.Reply(IpcJson.Element(new RecycleReply
@@ -142,10 +142,10 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
             if (request.Method == OpMethods.Undo)
             {
                 var record = args.TaskId is null
-                    ? operations.History().FirstOrDefault(OperationEngine.Undoable) ?? throw new GuixuException("没有可以撤销的操作。")
+                    ? operations.History().FirstOrDefault(operations.CanUndo) ?? throw new GuixuException("没有可以撤销的操作。")
                     : operations.Find(args.TaskId) ?? throw new GuixuException("找不到这条操作记录。");
                 var result = operations.Undo(record);
-                var reply = ReplyFor(record);
+                var reply = ReplyFor(operations, record);
                 reply.Message = result.Errors.Count == 0
                     ? $"已撤销{OpKind.Label(record.Kind)}"
                     : $"已撤销 {result.Restored} 项；{result.Errors.Count} 项保留：{result.Errors[0]}";
@@ -163,7 +163,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 OpMethods.RecycleRestore => operations.Restore(args.Ids is { Count: > 0 } ids ? ids : throw new GuixuException("没有给出要恢复的项目。")),
                 _ => operations.PurgeRecycled(args.Ids is { Count: > 0 } purge ? purge : [.. operations.Recycle.List().Select(entry => entry.Id)]),
             };
-            return request.Reply(IpcJson.Element(ReplyFor(done), IpcJson.Default.OpReply));
+            return request.Reply(IpcJson.Element(ReplyFor(operations, done), IpcJson.Default.OpReply));
         }
         finally
         {
@@ -171,10 +171,10 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
         }
     }
 
-    private static OpReply ReplyFor(TaskRecord record) => new()
+    private static OpReply ReplyFor(OperationEngine operations, TaskRecord record) => new()
     {
         TaskId = record.Id, Kind = record.Kind ?? "", Status = record.Status ?? "", Message = OpSummary.Describe(record),
-        Undoable = OperationEngine.Undoable(record),
+        Undoable = operations.CanUndo(record),
         Items = [.. record.Items.Select(item => new OpItemDto
         {
             Op = item.Op ?? "", Source = item.Source, Target = item.Target, Status = item.Status, Error = item.Error.Length > 0 ? item.Error : null,

@@ -133,6 +133,51 @@ public sealed class IpcTests : IDisposable
     }
 
     [Fact]
+    public void File_operations_and_undo_work_through_the_server()
+    {
+        var work = _temp.Dir("工作区");
+        Put(work, "a.txt", "a");
+        var recycle = _temp.Dir("回收区");
+        var operations = new OperationEngine(_temp.At("data"), recycleLocator: _ => recycle);
+        var server = new AgentServer(new Organizer(_temp.At("history")), "unused", "2.0.0-test", 0, operations: operations);
+        long id = 0;
+
+        IpcMessage Call(string method, OpRequest? args = null) =>
+            server.Handle(IpcMessage.Request(++id, method, args is null ? null : IpcJson.Element(args, IpcJson.Default.OpRequest)));
+        OpReply Done(string method, OpRequest? args = null)
+        {
+            var reply = Call(method, args);
+            Assert.Null(reply.Error);
+            return reply.Payload!.Value.Deserialize(IpcJson.Default.OpReply)!;
+        }
+
+        var renamed = Done(OpMethods.Rename, new OpRequest { Path = Path.Combine(work, "a.txt"), Name = "合同.txt" });
+        Assert.Equal("已重命名为“合同.txt”", renamed.Message);
+        Assert.True(renamed.Undoable);
+        Assert.Equal(Path.Combine(work, "合同.txt"), Assert.Single(renamed.Items).Target);
+
+        var deleted = Done(OpMethods.Delete, new OpRequest { Paths = [Path.Combine(work, "合同.txt")] });
+        Assert.Equal("delete", deleted.Kind);
+        var listing = Call(OpMethods.RecycleList).Payload!.Value.Deserialize(IpcJson.Default.RecycleReply)!;
+        Assert.Equal("合同.txt", Assert.Single(listing.Entries).Name);
+        Assert.Equal(1, listing.TotalSize);
+
+        // 不给 taskId 时撤销最近一条：先撤销删除，再撤销重命名。
+        Assert.Equal("已撤销删除", Done(OpMethods.Undo).Message);
+        Assert.Equal("已撤销重命名", Done(OpMethods.Undo).Message);
+        Assert.Equal("a", File.ReadAllText(Path.Combine(work, "a.txt")));
+        Assert.Contains("没有可以撤销", Call(OpMethods.Undo).Error);
+
+        var history = Call(OpMethods.History).Payload!.Value.Deserialize(IpcJson.Default.ListOpHistoryEntry)!;
+        Assert.Equal(["delete", "rename"], history.Select(entry => entry.Kind));
+        Assert.All(history, entry => Assert.False(entry.Undoable));
+
+        Assert.Contains("不能包含", Call(OpMethods.Rename, new OpRequest { Path = Path.Combine(work, "a.txt"), Name = "a?.txt" }).Error);
+        Assert.Contains("没有给出要处理的文件", Call(OpMethods.Delete, new OpRequest()).Error);
+        Assert.Contains("未知请求", Call("op.nothing").Error);
+    }
+
+    [Fact]
     public void Search_without_index_is_refused_with_a_clear_message()
     {
         var server = new AgentServer(new Organizer(_temp.At("history")), "unused", "2.0.0-test", recovered: 0);

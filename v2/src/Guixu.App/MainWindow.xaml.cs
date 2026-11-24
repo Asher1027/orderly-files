@@ -1,452 +1,762 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text.Json;
+using Guixu.App.Design;
+using Guixu.App.Explorer;
 using Guixu.Ipc;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
-using Microsoft.Windows.AppNotifications;
-using Microsoft.Windows.AppNotifications.Builder;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 using Windows.Storage.FileProperties;
+using Windows.System;
+using Windows.UI.Core;
+using static Guixu.App.Design.Tokens;
 
 namespace Guixu.App;
 
 /// <summary>
-/// 阶段 0 的技术小样，不是最终界面。它回答四个问题：大文件夹列表够不够快、
-/// 拖入拖出能不能用、能不能连上后台服务、非商店安装下带按钮的系统通知行不行。
-/// 界面进程只读目录；任何改动都应当发给后台服务，这里没有改动磁盘的代码。
+/// 主窗口：文件浏览与基础操作。界面进程只读目录；新建、重命名、复制、移动、删除和撤销都发给后台服务执行。
+/// 这个文件管导航、列表、预览和状态栏；操作在 MainWindow.Operations.cs，侧栏、工具条和功能页在 MainWindow.Chrome.cs。
 /// </summary>
 public sealed partial class MainWindow : Window
 {
+    /// <summary>浏览历史里的一步：一个文件夹，或一次搜索。</summary>
+    private sealed record Location(string? Folder, string? Query);
+
     private readonly SpikeOptions _options;
-    private readonly Dictionary<string, object?> _report = [];
-    private List<FileRow> _rows = [];
+    private readonly AgentLink _agent;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _refreshTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _toastTimer;
+    private readonly List<Location> _back = [];
+    private readonly List<Location> _forward = [];
+    private Location? _current;
+    private Ui _ui = new(Tokens.Light);
+    private ObservableCollection<Entry> _entries = [];
+    /// <summary>当前文件夹；显示搜索结果时为空。</summary>
     private string _folder = "";
-    private TaskCompletionSource? _firstContainer;
-    private bool _notificationsRegistered;
+    private string _searchNote = "";
+    private FileSystemWatcher? _watcher;
+    private string _sort = "name";
+    private bool _descending;
+    private bool _showHidden;
+    private List<Places.Place> _places = [];
+    private List<Places.Drive> _drives = [];
+    private int _previewVersion;
 
     public MainWindow(SpikeOptions options)
     {
         _options = options;
         InitializeComponent();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1100, 720));
+        Tokens.StyleList(FileList.Resources);
+        // 默认跟随系统；--theme 可以固定深色或浅色（设置页做好之前先用命令行）。
+        if (options.Theme is "dark" or "light")
+            Root.RequestedTheme = options.Theme == "dark" ? ElementTheme.Dark : ElementTheme.Light;
+        _agent =new AgentLink(PipeNames.ForCurrentUser(options.Pipe), AgentLink.FindAgent(options.Agent), options.AgentArguments());
+        _refreshTimer = DispatcherQueue.CreateTimer();
+        _refreshTimer.Interval = TimeSpan.FromMilliseconds(250);
+        _refreshTimer.IsRepeating = false;
+        _refreshTimer.Tick += async (_, _) => await RefreshAsync();
+        _toastTimer = DispatcherQueue.CreateTimer();
+        _toastTimer.Interval = TimeSpan.FromSeconds(8);
+        _toastTimer.IsRepeating = false;
+        _toastTimer.Tick += (_, _) => ToastSlot.Content = null;
+
+        var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(1280 * scale), (int)(800 * scale)));
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "guixu.ico"));
+
         Root.Loaded += OnLoaded;
-        Closed += (_, _) =>
+        Root.ActualThemeChanged += (_, _) => ApplyTheme();
+        Root.KeyDown += OnRootKeyDown;
+        Root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnRootPointerPressed), true);
+        Activated += async (_, args) =>
         {
-            // 退出时撤销通知注册，不在系统里留下小样的登记项。
-            if (_notificationsRegistered)
-                AppNotificationManager.Default.UnregisterAll();
+            // 插拔移动磁盘后回到窗口时更新侧栏。
+            if (args.WindowActivationState != WindowActivationState.Deactivated && _ui is not null && Root.IsLoaded)
+                await ReloadDrivesAsync();
         };
+        Closed += (_, _) => _watcher?.Dispose();
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        await NextFrame();
-        using (var process = Process.GetCurrentProcess())
-            _report["startupMs"] = Math.Round((DateTime.Now - process.StartTime).TotalMilliseconds);
-        await ConnectAgentAsync();
-        if (_options.Open is not null)
-            await OpenAsync(_options.Open);
-        if (_options.Search is not null)
-        {
-            AddressBox.Text = _options.Search;
-            await SearchAsync(_options.Search);
-        }
-        if (_options.Notify)
-        {
-            OnNotify(this, new RoutedEventArgs());
-            _report["notification"] = StatusText.Text;
-        }
-        if (_options.Report is null)
-            return;
-        await ScrollTestAsync();
-        await Task.Delay(1500);
-        using (var process = Process.GetCurrentProcess())
-        {
-            _report["workingSetMB"] = Math.Round(process.WorkingSet64 / 1048576.0, 1);
-            _report["privateMB"] = Math.Round(process.PrivateMemorySize64 / 1048576.0, 1);
-        }
-        _report["iconKinds"] = IconCache.Count;
-        File.WriteAllText(_options.Report, JsonSerializer.Serialize(_report, new JsonSerializerOptions { WriteIndented = true }));
-        if (_options.Exit)
-            Close();
+        _places = Places.Common();
+        _drives = await Task.Run(Places.Drives);
+        ApplyTheme();
+        if (FindChild<ScrollViewer>(FileList) is { } scroller)
+            scroller.ViewChanged += (_, _) => PositionRenameBox();
+        var start = _options.Open
+            ?? _places.FirstOrDefault(place => place.Name == "下载")?.Path
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        await NavigateAsync(_options.Search is { } query ? new Location(null, query) : new Location(start, null));
+        FileList.Focus(FocusState.Programmatic);
+        var (ping, error) = await _agent.CallAsync(Methods.Ping, null, IpcJson.Default.PingReply);
+        AgentText.Text = error ?? $"后台服务 {ping?.Version} 已连接";
+        await UpdateRecycleSizeAsync();
+        if (_options.SelfTest is { } report)
+            await SelfTestAsync(report);
     }
 
-    // ── 打开文件夹 ─────────────────────────────────────────────
-
-    private async Task OpenAsync(string folder)
+    /// <summary>深浅主题切换：组件库按新配色重新拼，列表行的类别颜色重新取。</summary>
+    private void ApplyTheme()
     {
-        if (!Directory.Exists(folder))
-        {
-            StatusText.Text = $"文件夹不存在：{folder}";
-            return;
-        }
-        var clock = Stopwatch.StartNew();
-        List<FileRow> rows;
-        try
-        {
-            rows = await Task.Run(() => ReadFolder(folder));
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            StatusText.Text = exception.Message;
-            return;
-        }
-        var readMs = clock.Elapsed.TotalMilliseconds;
-        _folder = folder;
-        _rows = rows;
-        AddressBox.Text = folder;
-        _firstContainer = rows.Count > 0 ? new TaskCompletionSource() : null;
-        FileList.ItemsSource = rows;
-        if (_firstContainer is not null)
-            await _firstContainer.Task;
-        await NextFrame();
-        var firstScreenMs = clock.Elapsed.TotalMilliseconds;
-        StatusText.Text = $"{rows.Count:N0} 个项目 · 读取并排序 {readMs:F0} 毫秒 · 首屏 {firstScreenMs:F0} 毫秒";
-        _report["items"] = rows.Count;
-        _report["readAndSortMs"] = Math.Round(readMs);
-        _report["firstScreenMs"] = Math.Round(firstScreenMs);
-    }
-
-    /// <summary>在后台线程读取目录。文件夹在前，名称按资源管理器的自然顺序排（文件2 排在 文件10 前面）。</summary>
-    private static List<FileRow> ReadFolder(string folder)
-    {
-        var rows = new List<FileRow>();
-        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
-        {
-            var isFolder = (entry.Attributes & System.IO.FileAttributes.Directory) != 0;
-            rows.Add(new FileRow(entry.FullName, entry.Name, isFolder, isFolder ? 0 : ((FileInfo)entry).Length, entry.LastWriteTime));
-        }
-        rows.Sort((left, right) => left.IsFolder != right.IsFolder ? (left.IsFolder ? -1 : 1) : StrCmpLogicalW(left.Name, right.Name));
-        return rows;
-    }
-
-    private void OnContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
-    {
-        if (args.InRecycleQueue)
-            return;
-        _firstContainer?.TrySetResult();
-        if (args.Item is FileRow { IsImage: true, ThumbnailRequested: false } row)
-            LoadThumbnail(row);
-    }
-
-    /// <summary>只给滚到眼前的图片取缩略图；失败时保留按扩展名的图标。</summary>
-    private static async void LoadThumbnail(FileRow row)
-    {
-        row.ThumbnailRequested = true;
-        try
-        {
-            var file = await StorageFile.GetFileFromPathAsync(row.Path);
-            using var thumbnail = await file.GetThumbnailAsync(ThumbnailMode.ListView, 40);
-            if (thumbnail is null || thumbnail.Size == 0)
-                return;
-            var image = new BitmapImage();
-            await image.SetSourceAsync(thumbnail);
-            row.SetThumbnail(image);
-        }
-        catch (Exception)
-        {
-        }
-    }
-
-    private async Task ScrollTestAsync()
-    {
-        if (_rows.Count < 100)
-            return;
-        var gaps = new List<double>();
-        var clock = new Stopwatch();
-        for (var step = 1; step <= 40; step++)
-        {
-            clock.Restart();
-            FileList.ScrollIntoView(_rows[(int)((long)_rows.Count * step / 41)], ScrollIntoViewAlignment.Leading);
-            await NextFrame();
-            await NextFrame();
-            gaps.Add(clock.Elapsed.TotalMilliseconds);
-        }
-        gaps.Sort();
-        _report["scrollJumpMedianMs"] = Math.Round(gaps[gaps.Count / 2], 1);
-        _report["scrollJumpMaxMs"] = Math.Round(gaps[^1], 1);
+        _ui = new Ui(Tokens.For(Root.ActualTheme));
+        FileKinds.Use(_ui);
+        BuildNavigation();
+        BuildToolbar();
+        BuildListHeader();
+        BuildSidebar();
+        var selected = SelectedPaths();
+        FileList.ItemsSource = null;
+        FileList.ItemsSource = _entries;
+        Reselect(selected.ToHashSet(StringComparer.OrdinalIgnoreCase));
+        UpdatePreview();
+        if (_page.Length > 0)
+            _ = ShowPageAsync(_page);
     }
 
     // ── 导航 ─────────────────────────────────────────────────
 
-    private async void OnOpen(object sender, RoutedEventArgs e) => await GoAsync(AddressBox.Text);
-
-    private async void OnAddressKeyDown(object sender, KeyRoutedEventArgs e)
+    private async Task NavigateAsync(Location target)
     {
-        if (e.Key == Windows.System.VirtualKey.Enter)
-            await GoAsync(AddressBox.Text);
+        if (!await LoadAsync(target))
+            return;
+        if (_current is not null && _current != target)
+        {
+            _back.Add(_current);
+            _forward.Clear();
+        }
+        _current = target;
+        AfterNavigate();
     }
 
-    /// <summary>地址栏里是存在的文件夹就打开它，否则当作搜索交给后台服务。</summary>
-    private Task GoAsync(string input)
+    private async Task GoBackAsync() => await StepAsync(_back, _forward);
+
+    private async Task GoForwardAsync() => await StepAsync(_forward, _back);
+
+    private async Task StepAsync(List<Location> from, List<Location> to)
     {
-        var text = input.Trim().Trim('"');
-        return Directory.Exists(text) ? OpenAsync(text) : SearchAsync(text);
+        while (from.Count > 0)
+        {
+            var target = from[^1];
+            from.RemoveAt(from.Count - 1);
+            // 历史里的文件夹可能已经不在了：跳过它，再往前一步。
+            if (!await LoadAsync(target))
+                continue;
+            if (_current is not null)
+                to.Add(_current);
+            _current = target;
+            AfterNavigate();
+            return;
+        }
+        UpdateNavigationButtons();
     }
 
-    private async Task MarkUsedAsync(string path)
+    private async Task GoUpAsync()
     {
+        if (_folder.Length == 0 || Path.GetDirectoryName(_folder) is not { } parent)
+            return;
+        var from = _folder;
+        await NavigateAsync(new Location(parent, null));
+        SelectPaths([from]);
+    }
+
+    private void AfterNavigate()
+    {
+        ClosePage();
+        UpdateNavigationButtons();
+        BuildSidebar();
+    }
+
+    private async Task<bool> LoadAsync(Location target)
+    {
+        EndRename();
+        return target.Query is { } query ? await LoadSearchAsync(query) : await LoadFolderAsync(target.Folder!);
+    }
+
+    private async Task<bool> LoadFolderAsync(string folder)
+    {
+        List<Entry> rows;
         try
         {
-            await using var client = await AgentClient.ConnectAsync(PipeNames.ForCurrentUser(_options.Pipe), 500);
-            await client.SendAsync(Methods.SearchUsed, IpcJson.Element(new PathRequest { Path = path }, IpcJson.Default.PathRequest));
+            rows = await Task.Run(() => ReadFolder(folder));
         }
-        catch (Exception exception) when (exception is TimeoutException or IOException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
+            ShowToast(exception is UnauthorizedAccessException ? $"没有权限打开“{folder}”。" : $"打不开“{folder}”：{exception.Message}", warning: true);
+            return false;
         }
+        _folder = folder;
+        SetEntries(rows);
+        Watch(folder);
+        SetCrumbs(folder);
+        SearchBox.Text = "";
+        Title = $"{DisplayName(folder)} - 归序";
+        return true;
     }
 
     /// <summary>全局搜索：界面进程不碰索引，只把输入发给后台服务，再把结果画出来。</summary>
-    private async Task SearchAsync(string text)
+    private async Task<bool> LoadSearchAsync(string query)
     {
-        if (text.Length == 0)
-            return;
-        var clock = Stopwatch.StartNew();
+        var request = IpcJson.Element(new SearchRequest { Text = query, Limit = 500 }, IpcJson.Default.SearchRequest);
+        var (reply, error) = await _agent.CallAsync(Methods.Search, request, IpcJson.Default.SearchReply);
+        if (reply is null)
+        {
+            ShowToast(error ?? "搜索没有结果返回。", warning: true);
+            return false;
+        }
+        _folder = "";
+        _watcher?.Dispose();
+        _watcher = null;
+        _searchNote = $"搜索“{query}”：共 {reply.Total:N0} 个结果"
+            + (reply.Hits.Count < reply.Total ? $"，显示前 {reply.Hits.Count} 个" : "")
+            + (reply.Note is null ? "" : " · " + reply.Note);
+        SetEntries([.. reply.Hits.Select(hit => new Entry(hit.Path, hit.Name, hit.Folder, hit.Size, DateTime.UnixEpoch.AddTicks(hit.Mtime / 100).ToLocalTime()))]);
+        Crumbs.ItemsSource = new List<Crumb> { new($"搜索“{query}”", "") };
+        SearchBox.Text = query;
+        Title = $"搜索“{query}” - 归序";
+        return true;
+    }
+
+    /// <summary>在后台线程读取目录。默认不显示隐藏和系统项，也不显示归序自己的回收区和临时文件。</summary>
+    private List<Entry> ReadFolder(string folder)
+    {
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            AttributesToSkip = _showHidden ? 0 : System.IO.FileAttributes.Hidden | System.IO.FileAttributes.System,
+        };
+        var rows = new List<Entry>();
+        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", options))
+        {
+            if (entry.Name.StartsWith(".guixu-", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var isFolder = (entry.Attributes & System.IO.FileAttributes.Directory) != 0;
+            rows.Add(new Entry(entry.FullName, entry.Name, isFolder, isFolder ? 0 : ((FileInfo)entry).Length, entry.LastWriteTime));
+        }
+        rows.Sort(Comparer());
+        return rows;
+    }
+
+    /// <summary>文件夹总在前；名称按资源管理器的自然顺序；时间和大小相同时再按名称。</summary>
+    private Comparison<Entry> Comparer()
+    {
+        var sort = _sort;
+        var descending = _descending;
+        static int ByName(Entry left, Entry right) => Format.Natural(left.Name, right.Name);
+        Comparison<Entry> inner = sort switch
+        {
+            "modified" => (left, right) => left.Modified.CompareTo(right.Modified) is var c and not 0 ? c : ByName(left, right),
+            "size" => (left, right) => left.Size.CompareTo(right.Size) is var c and not 0 ? c : ByName(left, right),
+            "type" => (left, right) => string.Compare(Path.GetExtension(left.Name), Path.GetExtension(right.Name), StringComparison.OrdinalIgnoreCase) is var c and not 0 ? c : ByName(left, right),
+            _ => ByName,
+        };
+        return (left, right) => left.IsFolder != right.IsFolder ? (left.IsFolder ? -1 : 1) : descending ? inner(right, left) : inner(left, right);
+    }
+
+    private void SetEntries(List<Entry> rows)
+    {
+        foreach (var row in rows)
+            row.IsCut = _cutPaths.Contains(row.Path);
+        _entries = new ObservableCollection<Entry>(rows);
+        FileList.ItemsSource = _entries;
+        AfterEntriesChanged();
+    }
+
+    private void AfterEntriesChanged()
+    {
+        EmptyText.Text = _folder.Length == 0 ? "没有找到。全局搜索只覆盖已加入索引的文件夹。" : "这个文件夹是空的。";
+        EmptyText.Visibility = _entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateStatus();
+        UpdatePreview();
+        UpdateToolbarState();
+    }
+
+    // ── 刷新：当前文件夹有变化时只更新变了的行，滚动位置和选中不丢 ──
+
+    private void Watch(string folder)
+    {
+        _watcher?.Dispose();
+        _watcher = null;
         try
         {
-            await using var client = await AgentClient.ConnectAsync(PipeNames.ForCurrentUser(_options.Pipe), 500);
-            var payload = IpcJson.Element(new SearchRequest { Text = text, Limit = 200 }, IpcJson.Default.SearchRequest);
-            var response = await client.SendAsync(Methods.Search, payload);
-            if (response.Error is not null)
+            var watcher = new FileSystemWatcher(folder)
             {
-                StatusText.Text = response.Error;
+                IncludeSubdirectories = false,
+                InternalBufferSize = 64 * 1024,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Size | NotifyFilters.LastWrite | NotifyFilters.Attributes,
+            };
+            watcher.Created += (_, _) => ScheduleRefresh();
+            watcher.Deleted += (_, _) => ScheduleRefresh();
+            watcher.Changed += (_, _) => ScheduleRefresh();
+            watcher.Renamed += (_, _) => ScheduleRefresh();
+            watcher.Error += (_, _) => ScheduleRefresh();
+            watcher.EnableRaisingEvents = true;
+            _watcher = watcher;
+        }
+        catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            // 监听不了（网络位置等）也能浏览，只是不会自动刷新。
+        }
+    }
+
+    private void ScheduleRefresh() => DispatcherQueue.TryEnqueue(() =>
+    {
+        _refreshTimer.Stop();
+        _refreshTimer.Start();
+    });
+
+    private async Task RefreshAsync()
+    {
+        _refreshTimer.Stop();
+        if (_folder.Length == 0)
+        {
+            if (_current?.Query is { } query)
+                await LoadSearchAsync(query);
+            return;
+        }
+        var folder = _folder;
+        List<Entry> fresh;
+        try
+        {
+            fresh = await Task.Run(() => ReadFolder(folder));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // 当前文件夹被删除或改名了：退到还存在的上一级。
+            if (folder == _folder && NearestExisting(folder) is { } parent)
+                await NavigateAsync(new Location(parent, null));
+            return;
+        }
+        if (folder != _folder)
+            return;
+        Merge(fresh);
+    }
+
+    private void Merge(List<Entry> fresh)
+    {
+        var selected = SelectedPaths().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var oldPaths = _entries.Select(entry => entry.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var newPaths = fresh.Select(entry => entry.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int i = 0, j = 0;
+        while (i < _entries.Count || j < fresh.Count)
+        {
+            if (j >= fresh.Count)
+            {
+                _entries.RemoveAt(i);
+                continue;
+            }
+            var next = fresh[j];
+            next.IsCut = _cutPaths.Contains(next.Path);
+            if (i >= _entries.Count)
+            {
+                _entries.Add(next);
+                i++;
+                j++;
+                continue;
+            }
+            var current = _entries[i];
+            if (string.Equals(current.Path, next.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!current.SameAs(next))
+                    _entries[i] = next;
+                i++;
+                j++;
+            }
+            else if (!newPaths.Contains(current.Path))
+            {
+                _entries.RemoveAt(i);
+            }
+            else if (!oldPaths.Contains(next.Path))
+            {
+                _entries.Insert(i, next);
+                i++;
+                j++;
+            }
+            else
+            {
+                // 排序位置变了（例如按大小排时文件变大了）：整体替换。
+                SetEntries(fresh);
+                Reselect(selected);
                 return;
             }
-            var reply = response.Payload!.Value.Deserialize(IpcJson.Default.SearchReply)!;
-            _rows = [.. reply.Hits.Select(hit => new FileRow(hit.Path, hit.Name, hit.Folder, hit.Size, DateTime.UnixEpoch.AddTicks(hit.Mtime / 100).ToLocalTime()))];
-            _folder = "";
-            FileList.ItemsSource = _rows;
-            StatusText.Text = $"搜索“{text}”：共 {reply.Total:N0} 个结果，显示前 {reply.Hits.Count} 个 · 后台服务 {reply.Micros / 1000.0:F1} 毫秒，往返 {clock.Elapsed.TotalMilliseconds:F0} 毫秒"
-                + (reply.Note is null ? "" : " · " + reply.Note);
-            _report["searchTotal"] = reply.Total;
-            _report["searchRoundTripMs"] = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
-            _report["searchAgentMs"] = Math.Round(reply.Micros / 1000.0, 1);
-            _report["searchFirst"] = reply.Hits.FirstOrDefault()?.Name;
         }
-        catch (Exception exception) when (exception is TimeoutException or IOException)
+        Reselect(selected);
+        AfterEntriesChanged();
+    }
+
+    private static string? NearestExisting(string folder)
+    {
+        for (var parent = Path.GetDirectoryName(folder); parent is not null; parent = Path.GetDirectoryName(parent))
         {
-            StatusText.Text = "后台服务未运行，无法搜索。";
+            if (Directory.Exists(parent))
+                return parent;
+        }
+        return null;
+    }
+
+    // ── 选中、打开 ───────────────────────────────────────────
+
+    private List<Entry> Selected() => [.. FileList.SelectedItems.OfType<Entry>()];
+
+    private List<string> SelectedPaths() => [.. Selected().Select(entry => entry.Path)];
+
+    private void Reselect(HashSet<string> paths)
+    {
+        if (paths.Count == 0)
+            return;
+        foreach (var entry in _entries)
+        {
+            if (paths.Contains(entry.Path) && !FileList.SelectedItems.Contains(entry))
+                FileList.SelectedItems.Add(entry);
         }
     }
 
-    private async void OnUp(object sender, RoutedEventArgs e)
+    /// <summary>只选中这些路径，并把第一个滚到眼前。</summary>
+    private void SelectPaths(IEnumerable<string> paths)
     {
-        if (Path.GetDirectoryName(_folder) is { } parent)
-            await OpenAsync(parent);
+        var wanted = paths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        FileList.SelectedItems.Clear();
+        Entry? first = null;
+        foreach (var entry in _entries)
+        {
+            if (!wanted.Contains(entry.Path))
+                continue;
+            FileList.SelectedItems.Add(entry);
+            first ??= entry;
+        }
+        if (first is not null)
+            FileList.ScrollIntoView(first);
     }
 
-    private async void OnDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (FileList.SelectedItem is not FileRow row)
-            return;
+        UpdateStatus();
+        UpdatePreview();
+        UpdateToolbarState();
+    }
+
+    private async void OnListDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is Entry entry)
+            await OpenEntryAsync(entry);
+    }
+
+    private async Task OpenEntryAsync(Entry entry)
+    {
         // 从搜索结果里打开的项目告诉后台服务一声，下次搜索时它会靠前。
         if (_folder.Length == 0)
-            _ = MarkUsedAsync(row.Path);
-        if (row.IsFolder)
-            await OpenAsync(row.Path);
+            _ = _agent.SendAsync(Methods.SearchUsed, IpcJson.Element(new PathRequest { Path = entry.Path }, IpcJson.Default.PathRequest));
+        if (entry.IsFolder)
+        {
+            await NavigateAsync(new Location(entry.Path, null));
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(entry.Path) { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
+        {
+            ShowToast($"打不开“{entry.Name}”：{exception.Message}", warning: true);
+        }
+    }
+
+    // ── 地址栏与搜索 ─────────────────────────────────────────
+
+    private void SetCrumbs(string folder)
+    {
+        var crumbs = new List<Crumb>();
+        for (var directory = new DirectoryInfo(folder); directory is not null; directory = directory.Parent)
+            crumbs.Insert(0, new Crumb(directory.Parent is null ? DriveName(directory.FullName) : directory.Name, directory.FullName));
+        Crumbs.ItemsSource = crumbs;
+    }
+
+    private string DriveName(string root) =>
+        _drives.FirstOrDefault(drive => string.Equals(drive.Path, root, StringComparison.OrdinalIgnoreCase))?.Name ?? root.TrimEnd('\\');
+
+    private string DisplayName(string folder) =>
+        Path.GetFileName(folder.TrimEnd('\\')) is { Length: > 0 } name ? name : DriveName(folder);
+
+    private async void OnCrumbClicked(BreadcrumbBar sender, BreadcrumbBarItemClickedEventArgs args)
+    {
+        if (args.Item is Crumb { Path.Length: > 0 } crumb && !Same(crumb.Path, _folder))
+            await NavigateAsync(new Location(crumb.Path, null));
+    }
+
+    private void OnAddressTapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (AddressBox.Visibility == Visibility.Visible)
+            return;
+        // 点在某一节上是跳转，由面包屑处理；点在空白处才改为输入路径。
+        for (var node = e.OriginalSource as DependencyObject; node is not null && node != AddressFrame; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is BreadcrumbBarItem)
+                return;
+        }
+        BeginAddressEdit();
+    }
+
+    private void BeginAddressEdit()
+    {
+        Crumbs.Visibility = Visibility.Collapsed;
+        AddressBox.Visibility = Visibility.Visible;
+        AddressBox.Text = _folder;
+        AddressBox.Focus(FocusState.Programmatic);
+        AddressBox.SelectAll();
+    }
+
+    private void EndAddressEdit()
+    {
+        AddressBox.Visibility = Visibility.Collapsed;
+        Crumbs.Visibility = Visibility.Visible;
+    }
+
+    private void OnAddressLostFocus(object sender, RoutedEventArgs e) => EndAddressEdit();
+
+    private async void OnAddressKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            EndAddressEdit();
+            FileList.Focus(FocusState.Programmatic);
+            return;
+        }
+        if (e.Key != VirtualKey.Enter)
+            return;
+        e.Handled = true;
+        var text = Environment.ExpandEnvironmentVariables(AddressBox.Text.Trim().Trim('"'));
+        EndAddressEdit();
+        if (text.Length == 0)
+            return;
+        if (!Path.IsPathRooted(text) && _folder.Length > 0)
+            text = Path.Combine(_folder, text);
+        string full;
+        try
+        {
+            full = Path.GetFullPath(text);
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            ShowToast($"“{text}”不是有效的路径。", warning: true);
+            return;
+        }
+        if (Directory.Exists(full))
+        {
+            await NavigateAsync(new Location(full, null));
+        }
+        else if (File.Exists(full))
+        {
+            await NavigateAsync(new Location(Path.GetDirectoryName(full)!, null));
+            SelectPaths([full]);
+        }
         else
-            Process.Start(new ProcessStartInfo(row.Path) { UseShellExecute = true });
-    }
-
-    // ── 拖出与拖入 ───────────────────────────────────────────
-
-    private void OnDragItemsStarting(object sender, DragItemsStartingEventArgs e)
-    {
-        var paths = e.Items.OfType<FileRow>().Select(row => row.Path).ToList();
-        e.Data.RequestedOperation = DataPackageOperation.Copy | DataPackageOperation.Move;
-        // 延迟提供：只有对方真的要文件时才去解析，拖动一大批文件时起手不卡。
-        e.Data.SetDataProvider(StandardDataFormats.StorageItems, async request =>
         {
-            var deferral = request.GetDeferral();
-            try
-            {
-                var items = new List<IStorageItem>();
-                foreach (var path in paths)
-                    items.Add(Directory.Exists(path) ? await StorageFolder.GetFolderFromPathAsync(path) : await StorageFile.GetFileFromPathAsync(path));
-                request.SetData(items);
-            }
-            finally
-            {
-                deferral.Complete();
-            }
-        });
-    }
-
-    private void OnDragOver(object sender, DragEventArgs e)
-    {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
-            return;
-        e.AcceptedOperation = DataPackageOperation.Copy;
-        e.DragUIOverride.Caption = "交给归序";
-    }
-
-    private async void OnDrop(object sender, DragEventArgs e)
-    {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
-            return;
-        var deferral = e.GetDeferral();
-        try
-        {
-            var items = await e.DataView.GetStorageItemsAsync();
-            // 小样只确认拿得到路径；正式版在这里把路径发给后台服务去整理。
-            StatusText.Text = $"收到拖入的 {items.Count} 个项目，第一个：{items.FirstOrDefault()?.Path}";
+            ShowToast($"找不到“{text}”。", warning: true);
         }
-        finally
+        FileList.Focus(FocusState.Programmatic);
+    }
+
+    private async void OnSearchKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape)
         {
-            deferral.Complete();
+            e.Handled = true;
+            SearchBox.Text = "";
+            FileList.Focus(FocusState.Programmatic);
+        }
+        else if (e.Key == VirtualKey.Enter && SearchBox.Text.Trim() is { Length: > 0 } text)
+        {
+            e.Handled = true;
+            await NavigateAsync(new Location(null, text));
+            FileList.Focus(FocusState.Programmatic);
         }
     }
 
-    // ── 后台服务 ─────────────────────────────────────────────
+    // ── 键盘与鼠标 ───────────────────────────────────────────
 
-    private async Task ConnectAgentAsync()
+    private static bool Down(VirtualKey key) => InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
+
+    private bool EditingText => FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox;
+
+    /// <summary>窗口级快捷键。焦点在输入框里时不抢输入框自己的按键。</summary>
+    private async void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        var clock = Stopwatch.StartNew();
-        try
+        var ctrl = Down(VirtualKey.Control);
+        var alt = e.KeyStatus.IsMenuKeyDown;
+        if (ctrl && e.Key is VirtualKey.F or VirtualKey.E)
         {
-            await using var client = await AgentClient.ConnectAsync(PipeNames.ForCurrentUser(_options.Pipe), 500);
-            var reply = await client.SendAsync(Methods.Ping);
-            var version = reply.Payload?.GetProperty("version").GetString();
-            AgentText.Text = $"后台服务 {version} 已连接（{clock.ElapsedMilliseconds} 毫秒）";
-            _report["agentVersion"] = version;
-            _report["agentPingMs"] = clock.ElapsedMilliseconds;
-        }
-        catch (Exception exception) when (exception is TimeoutException or IOException)
-        {
-            AgentText.Text = "后台服务未运行";
-            _report["agentVersion"] = null;
-        }
-    }
-
-    // ── 系统通知 ─────────────────────────────────────────────
-
-    private void OnNotify(object sender, RoutedEventArgs e)
-    {
-        if (_options.Aumid is not null)
-        {
-            ShowClassicNotification(_options.Aumid);
+            e.Handled = true;
+            SearchBox.Focus(FocusState.Keyboard);
+            SearchBox.SelectAll();
             return;
         }
+        if ((ctrl && e.Key == VirtualKey.L) || (alt && e.Key == VirtualKey.D))
+        {
+            e.Handled = true;
+            BeginAddressEdit();
+            return;
+        }
+        if (EditingText)
+            return;
+        Func<Task>? action = (e.Key, ctrl, alt) switch
+        {
+            (VirtualKey.Left, false, true) => GoBackAsync,
+            (VirtualKey.Right, false, true) => GoForwardAsync,
+            (VirtualKey.Up, false, true) => GoUpAsync,
+            (VirtualKey.F5, _, _) => RefreshAsync,
+            (VirtualKey.N, true, false) when Down(VirtualKey.Shift) => NewFolderAsync,
+            (VirtualKey.Z, true, false) => () => UndoAsync(),
+            _ => null,
+        };
+        if (action is null)
+            return;
+        e.Handled = true;
+        await action();
+    }
+
+    /// <summary>列表里的按键：打开、删除、重命名、剪贴板、返回上一级。</summary>
+    private async void OnListKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        var ctrl = Down(VirtualKey.Control);
+        Func<Task>? action = (e.Key, ctrl) switch
+        {
+            (VirtualKey.Enter, false) => OpenSelectionAsync,
+            (VirtualKey.Delete, _) => Down(VirtualKey.Shift) ? new Func<Task>(PurgeSelectionAsync) : DeleteSelectionAsync,
+            (VirtualKey.F2, false) => () => BeginRenameAsync(),
+            (VirtualKey.C, true) => () => ToClipboardAsync(cut: false),
+            (VirtualKey.X, true) => () => ToClipboardAsync(cut: true),
+            (VirtualKey.V, true) => PasteAsync,
+            (VirtualKey.Back, false) => GoUpAsync,
+            _ => null,
+        };
+        if (action is null)
+            return;
+        e.Handled = true;
+        await action();
+    }
+
+    private async Task OpenSelectionAsync()
+    {
+        var selected = Selected();
+        if (selected.Count == 1)
+        {
+            await OpenEntryAsync(selected[0]);
+            return;
+        }
+        foreach (var file in selected.Where(entry => !entry.IsFolder).Take(20))
+            await OpenEntryAsync(file);
+    }
+
+    private async void OnRootPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var properties = e.GetCurrentPoint(Root).Properties;
+        if (properties.IsXButton1Pressed)
+        {
+            e.Handled = true;
+            await GoBackAsync();
+        }
+        else if (properties.IsXButton2Pressed)
+        {
+            e.Handled = true;
+            await GoForwardAsync();
+        }
+    }
+
+    // ── 预览面板与状态栏 ─────────────────────────────────────
+
+    private void UpdateStatus()
+    {
+        var selected = Selected();
+        var text = _folder.Length == 0 ? _searchNote : $"{_entries.Count:N0} 个项目";
+        if (selected.Count > 0)
+        {
+            text += $" · 已选 {selected.Count} 个";
+            var bytes = selected.Where(entry => !entry.IsFolder).Sum(entry => entry.Size);
+            if (bytes > 0)
+                text += " · " + Format.Size(bytes);
+        }
+        StatusText.Text = text;
+    }
+
+    private void UpdatePreview()
+    {
+        var version = ++_previewVersion;
+        var p = _ui.P;
+        var selected = Selected();
+        Grid Property(string label, string value) => Ui.Columns("72,*", Space2, _ui.Caption(label), _ui.Text(value, wrap: true));
+        StackPanel content;
+        if (selected.Count == 1)
+        {
+            var entry = selected[0];
+            var icon = _ui.KindIcon(entry.Kind, 56);
+            var visual = new Border { Height = 190, Background = Ui.Brush(p.SurfaceSunken), CornerRadius = RadiusMedium, Child = icon };
+            var properties = Ui.V(Space2, Property("类型", Places.TypeName(entry.Name, entry.IsFolder)));
+            if (!entry.IsFolder)
+                properties.Children.Add(Property("大小", entry.Size < 1024 ? Format.Size(entry.Size) : $"{Format.Size(entry.Size)}（{entry.Size:N0} 字节）"));
+            properties.Children.Add(Property("修改时间", entry.ModifiedText));
+            properties.Children.Add(Property("位置", Path.GetDirectoryName(entry.Path) ?? entry.Path));
+            var open = _ui.Secondary("打开", Glyph.Open);
+            open.Click += async (_, _) => await OpenEntryAsync(entry);
+            content = Ui.V(Space4, visual, _ui.Text(entry.Name, FontSubtitle, bold: true, wrap: true), _ui.Divider(), properties, _ui.Divider(), open);
+            if (entry.Kind is "image" or "video" || entry.Name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                _ = LoadThumbnailAsync(entry, visual, version);
+        }
+        else if (selected.Count > 1)
+        {
+            var files = selected.Count(entry => !entry.IsFolder);
+            var bytes = selected.Where(entry => !entry.IsFolder).Sum(entry => entry.Size);
+            content = Ui.V(Space2, _ui.Text($"已选 {selected.Count} 个项目", FontSubtitle, bold: true),
+                _ui.Caption($"{selected.Count - files} 个文件夹，{files} 个文件" + (bytes > 0 ? $"，共 {Format.Size(bytes)}" : "")));
+        }
+        else if (_folder.Length > 0)
+        {
+            var folders = _entries.Count(entry => entry.IsFolder);
+            content = Ui.V(Space2, _ui.Text(DisplayName(_folder), FontSubtitle, bold: true, wrap: true),
+                _ui.Caption($"{folders} 个文件夹，{_entries.Count - folders} 个文件"), _ui.Divider(), Property("位置", _folder));
+        }
+        else
+        {
+            content = Ui.V(Space2, _ui.Text("搜索结果", FontSubtitle, bold: true), _ui.Caption(_searchNote, p.TextSecondary));
+        }
+        PreviewSlot.Content = content;
+    }
+
+    /// <summary>图片、视频和 PDF 用系统缩略图；选中项已经换了就不再放上去。</summary>
+    private async Task LoadThumbnailAsync(Entry entry, Border box, int version)
+    {
         try
         {
-            if (!_notificationsRegistered)
-            {
-                AppNotificationManager.Default.NotificationInvoked += (_, args) =>
-                    DispatcherQueue.TryEnqueue(() => StatusText.Text = args.Arguments.TryGetValue("action", out var action) && action == "undo"
-                        ? "通知上的“撤销”被点击：正式版在这里请求后台服务撤销。"
-                        : "通知被点击。");
-                // 非商店安装的程序必须自己给出名称和图标。只调用 Register() 时，Windows 的登记里没有名称和图标，
-                // 通知会被悄悄丢掉：不弹横幅，通知中心里也没有（2026-11-22 实测发现）。
-                var icon = new Uri(Path.Combine(AppContext.BaseDirectory, "Assets", "guixu.ico"));
-                AppNotificationManager.Default.Register("归序", icon);
-                _notificationsRegistered = true;
-            }
-            var setting = AppNotificationManager.Default.Setting;
-            if (setting != AppNotificationSetting.Enabled)
-            {
-                StatusText.Text = setting switch
-                {
-                    AppNotificationSetting.DisabledForApplication => "系统设置里关闭了归序的通知，请在“设置 › 系统 › 通知”里打开。",
-                    AppNotificationSetting.DisabledForUser => "系统设置里关闭了所有通知。",
-                    AppNotificationSetting.DisabledByGroupPolicy => "通知被组策略禁止。",
-                    _ => $"通知不可用：{setting}",
-                };
+            var file = await StorageFile.GetFileFromPathAsync(entry.Path);
+            using var thumbnail = await file.GetThumbnailAsync(ThumbnailMode.SingleItem, 256);
+            if (thumbnail is null || thumbnail.Size == 0 || version != _previewVersion)
                 return;
-            }
-            AppNotificationManager.Default.Show(new AppNotificationBuilder()
-                .AddText("归序小样 · 测试通知")
-                .AddText("这是一条测试，没有文件被移动。")
-                .AddButton(new AppNotificationButton("撤销").AddArgument("action", "undo"))
-                .AddButton(new AppNotificationButton("打开位置").AddArgument("action", "reveal"))
-                .BuildNotification());
-            StatusText.Text = "测试通知已发送。请点通知上的“撤销”，看这里是否有反应。";
-            _ = ReportDeliveredAsync();
+            var image = new BitmapImage();
+            await image.SetSourceAsync(thumbnail);
+            if (version == _previewVersion)
+                box.Child = new Image { Source = image, Stretch = Stretch.Uniform, Margin = new Thickness(Space2) };
         }
-        catch (Exception exception)
+        catch (Exception)
         {
-            StatusText.Text = "通知发送失败：" + exception.Message;
-        }
-    }
-
-    private Windows.UI.Notifications.ToastNotification? _toast;
-
-    /// <summary>
-    /// 经典通知接口：用开始菜单快捷方式上的应用身份发通知。实测（Windows 11 26200）只在注册表里登记的身份，
-    /// 通知会被收下但不显示；Windows App SDK 的通知接口在非商店安装时用的正是这种身份。
-    /// 进程还在时，点通知上的按钮会触发 Activated 事件。
-    /// </summary>
-    private void ShowClassicNotification(string aumid)
-    {
-        try
-        {
-            var xml = new Windows.Data.Xml.Dom.XmlDocument();
-            xml.LoadXml("""
-                <toast launch="action=open">
-                  <visual><binding template="ToastGeneric">
-                    <text>归序小样 · 测试通知</text>
-                    <text>这是一条测试，没有文件被移动。</text>
-                  </binding></visual>
-                  <actions>
-                    <action content="撤销" arguments="action=undo" activationType="foreground"/>
-                    <action content="打开位置" arguments="action=reveal" activationType="foreground"/>
-                  </actions>
-                </toast>
-                """);
-            _toast = new Windows.UI.Notifications.ToastNotification(xml) { Tag = "guixu-spike", Group = "guixu-spike" };
-            _toast.Activated += (_, args) =>
-            {
-                var arguments = (args as Windows.UI.Notifications.ToastActivatedEventArgs)?.Arguments ?? "";
-                DispatcherQueue.TryEnqueue(() => StatusText.Text = arguments == "action=undo"
-                    ? "通知上的“撤销”被点击：正式版在这里请求后台服务撤销。"
-                    : $"通知被点击（{arguments}）。");
-            };
-            var notifier = Windows.UI.Notifications.ToastNotificationManager.CreateToastNotifier(aumid);
-            // 快捷方式身份在系统设置里还没有记录时，读 Setting 会报“找不到元素”（0x80070490），但通知照样能发；
-            // 只有明确读到“被关闭”才不发。
-            Windows.UI.Notifications.NotificationSetting? setting = null;
-            try
-            {
-                setting = notifier.Setting;
-            }
-            catch (System.Runtime.InteropServices.COMException)
-            {
-            }
-            if (setting is { } known && known != Windows.UI.Notifications.NotificationSetting.Enabled)
-            {
-                StatusText.Text = $"这个应用身份的通知被关闭了：{known}";
-                return;
-            }
-            notifier.Show(_toast);
-            StatusText.Text = "测试通知已发送（经典接口）。请点通知上的“撤销”，看这里是否有反应。";
-        }
-        catch (Exception exception)
-        {
-            StatusText.Text = $"通知发送失败：{exception.GetType().Name} 0x{exception.HResult:X8} {exception.Message}";
-        }
-    }
-
-    /// <summary>问 Windows 现在留着几条归序的通知：发出去却是 0 条，说明系统收下后丢掉了。</summary>
-    private async Task ReportDeliveredAsync()
-    {
-        try
-        {
-            await Task.Delay(1000);
-            var delivered = await AppNotificationManager.Default.GetAllAsync();
-            AgentText.Text = $"Windows 里现有 {delivered.Count} 条归序通知";
-            _report["notificationsDelivered"] = delivered.Count;
-        }
-        catch (Exception exception)
-        {
-            AgentText.Text = "查询通知失败：" + exception.Message;
+            // 取不到缩略图时保留类别图标。
         }
     }
 
     // ── 工具 ─────────────────────────────────────────────────
+
+    private static bool Same(string? left, string? right) =>
+        left is not null && right is not null &&
+        string.Equals(Path.TrimEndingDirectorySeparator(left), Path.TrimEndingDirectorySeparator(right), StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsInside(string path, string folder) =>
+        path.StartsWith(Path.TrimEndingDirectorySeparator(folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private static Task NextFrame()
     {
@@ -460,6 +770,19 @@ public sealed partial class MainWindow : Window
         return completion.Task;
     }
 
-    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
-    private static extern int StrCmpLogicalW(string left, string right);
+    private static T? FindChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T found)
+                return found;
+            if (FindChild<T>(child) is { } deeper)
+                return deeper;
+        }
+        return null;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint window);
 }

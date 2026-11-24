@@ -99,6 +99,29 @@ public static class Tokens
     public const string NumericFont = "Segoe UI Variable Text,Segoe UI,Microsoft YaHei UI";
 
     /// <summary>
+    /// 列表的选中与悬停：选中行用浅靛蓝底，左侧指示条用品牌色，和设计稿一致。
+    /// 放在应用资源里对列表不生效（实测仍是系统的灰底蓝条），所以直接装到列表控件自己的资源里。
+    /// </summary>
+    public static void StyleList(ResourceDictionary resources)
+    {
+        foreach (var palette in new[] { Light, Dark })
+        {
+            var theme = new ResourceDictionary();
+            foreach (var (key, color) in new[]
+            {
+                ("ListViewItemBackgroundSelected", palette.AccentSubtle), ("ListViewItemBackgroundSelectedPointerOver", palette.AccentSubtle),
+                ("ListViewItemBackgroundSelectedPressed", palette.AccentSubtle), ("ListViewItemBackgroundPointerOver", palette.Hover),
+                ("ListViewItemSelectionIndicatorBrush", palette.Accent), ("ListViewItemSelectionIndicatorPointerOverBrush", palette.Accent),
+                ("ListViewItemSelectionIndicatorPressedBrush", palette.Accent),
+            })
+            {
+                theme[key] = new SolidColorBrush(color);
+            }
+            resources.ThemeDictionaries[palette.Name] = theme;
+        }
+    }
+
+    /// <summary>
     /// 把变量装进应用资源：XAML 里可以写 {ThemeResource GxAccentBrush}，
     /// 同时把系统控件的强调色（主按钮等）换成品牌色。必须在创建窗口之前调用。
     /// </summary>
