@@ -1,0 +1,380 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Guixu.App.Explorer;
+
+namespace Guixu.App;
+
+/// <summary>
+/// 自检：--selftest &lt;报告.json&gt; --open &lt;临时文件夹&gt;。窗口不抢焦点，按界面上的按钮和快捷键调用的同一批方法
+/// 做一遍新建、重命名、删除、撤销、导航、排序、外部改动自动刷新和两个功能页，结果写成 JSON 后退出。
+/// 不用剪贴板（不动用户的剪贴板），也不模拟鼠标和键盘。
+/// </summary>
+public sealed partial class MainWindow
+{
+    private async Task SelfTestAsync(string reportPath)
+    {
+        var steps = new List<Dictionary<string, object?>>();
+        var clock = Stopwatch.StartNew();
+        async Task Step(string name, Func<Task<string?>> body)
+        {
+            var started = clock.Elapsed.TotalMilliseconds;
+            string? problem;
+            try
+            {
+                problem = await body();
+            }
+            catch (Exception exception)
+            {
+                problem = $"{exception.GetType().Name}: {exception.Message}";
+            }
+            steps.Add(new() { ["step"] = name, ["ok"] = problem is null, ["problem"] = problem, ["ms"] = Math.Round(clock.Elapsed.TotalMilliseconds - started) });
+        }
+        Entry? Find(string name) => _entries.FirstOrDefault(entry => entry.Name == name);
+        string Toast() => (ToastSlot.Content as Microsoft.UI.Xaml.Controls.Border)?.Child is Microsoft.UI.Xaml.Controls.Grid grid
+            ? string.Join(" ", grid.Children.OfType<Microsoft.UI.Xaml.Controls.TextBlock>().Select(text => text.Text)) : "";
+        bool ToastHasUndo() => (ToastSlot.Content as Microsoft.UI.Xaml.Controls.Border)?.Child is Microsoft.UI.Xaml.Controls.Grid grid
+            && grid.Children.OfType<Microsoft.UI.Xaml.Controls.HyperlinkButton>().Any();
+        async Task<bool> Eventually(Func<bool> condition, int milliseconds = 3000)
+        {
+            for (var waited = 0; waited < milliseconds; waited += 50)
+            {
+                if (condition())
+                    return true;
+                await Task.Delay(50);
+            }
+            return condition();
+        }
+        var root = _folder;
+
+        await Step("打开文件夹", () => Task.FromResult(_entries.Count == 2 && Find("a.txt") is not null && Find("子文件夹") is not null
+            ? null : $"列表应为 a.txt 和 子文件夹，实际 {string.Join("、", _entries.Select(entry => entry.Name))}"));
+
+        await Step("新建文件夹并进入命名状态", async () =>
+        {
+            await NewFolderAsync();
+            if (Find("新建文件夹") is null)
+                return "列表里没有“新建文件夹”";
+            if (_renaming?.Name != "新建文件夹" || RenameBox.Visibility != Microsoft.UI.Xaml.Visibility.Visible)
+                return "没有进入命名状态";
+            if (RenameBox.SelectedText != "新建文件夹")
+                return $"选中的文字是“{RenameBox.SelectedText}”";
+            RenameBox.Text = "项目资料";
+            await CommitRenameAsync();
+            return Find("项目资料") is { IsFolder: true } && Find("新建文件夹") is null && Selected().SingleOrDefault()?.Name == "项目资料"
+                ? null : $"改名后列表：{string.Join("、", _entries.Select(entry => entry.Name))}";
+        });
+
+        await Step("新建文本文件，默认只选中主文件名", async () =>
+        {
+            await NewFileAsync("新建文本文档.txt");
+            if (RenameBox.SelectedText != "新建文本文档")
+                return $"选中的文字是“{RenameBox.SelectedText}”";
+            RenameBox.Text = "说明.txt";
+            await CommitRenameAsync();
+            return File.Exists(Path.Combine(root, "说明.txt")) && Find("说明.txt") is not null ? null : "没有得到 说明.txt";
+        });
+
+        await Step("非法名称在界面上就被拦下", async () =>
+        {
+            SelectPaths([Path.Combine(root, "说明.txt")]);
+            await BeginRenameAsync();
+            RenameBox.Text = "坏:名字.txt";
+            await CommitRenameAsync();
+            return Toast().Contains("不能包含") && File.Exists(Path.Combine(root, "说明.txt")) ? null : $"反馈条：{Toast()}";
+        });
+
+        await Step("删除到回收区，反馈条带撤销", async () =>
+        {
+            SelectPaths([Path.Combine(root, "说明.txt")]);
+            await DeleteSelectionAsync();
+            if (Find("说明.txt") is not null || File.Exists(Path.Combine(root, "说明.txt")))
+                return "文件还在";
+            return Toast().Contains("回收区") && ToastHasUndo() ? null : $"反馈条：{Toast()}";
+        });
+
+        await Step("Ctrl+Z 撤销删除", async () =>
+        {
+            await UndoAsync();
+            return Find("说明.txt") is not null && Toast().Contains("已撤销") ? null : $"反馈条：{Toast()}";
+        });
+
+        await Step("外部新建的文件自动出现", async () =>
+        {
+            File.WriteAllText(Path.Combine(root, "外部写入.md"), "外部");
+            return await Eventually(() => Find("外部写入.md") is not null) ? null : "1 秒内没有出现在列表里";
+        });
+
+        await Step("外部删除的文件自动消失，选中不受影响", async () =>
+        {
+            SelectPaths([Path.Combine(root, "a.txt")]);
+            File.Delete(Path.Combine(root, "外部写入.md"));
+            var gone = await Eventually(() => Find("外部写入.md") is null);
+            return gone && Selected().SingleOrDefault()?.Name == "a.txt" ? null : $"消失：{gone}，选中：{Selected().SingleOrDefault()?.Name}";
+        });
+
+        await Step("进入文件夹、后退、前进、上一级", async () =>
+        {
+            await OpenEntryAsync(Find("子文件夹")!);
+            if (!Same(_folder, Path.Combine(root, "子文件夹")) || Find("b.txt") is null)
+                return $"没有进入子文件夹：{_folder}";
+            await GoBackAsync();
+            if (!Same(_folder, root))
+                return "后退没有回到原文件夹";
+            await GoForwardAsync();
+            if (!Same(_folder, Path.Combine(root, "子文件夹")))
+                return "前进没有回到子文件夹";
+            await GoUpAsync();
+            return Same(_folder, root) && Selected().SingleOrDefault()?.Name == "子文件夹" ? null : "上一级之后没有选中来时的文件夹";
+        });
+
+        await Step("按大小排序，文件夹仍在前", () =>
+        {
+            File.WriteAllText(Path.Combine(root, "大文件.bin"), new string('x', 5000));
+            return Task.FromResult<string?>(null);
+        });
+        await Eventually(() => Find("大文件.bin") is not null);
+        await Step("按大小排序结果", () =>
+        {
+            SortBy("size");
+            var names = _entries.Select(entry => entry.Name).ToList();
+            var foldersFirst = _entries.TakeWhile(entry => entry.IsFolder).Count() == _entries.Count(entry => entry.IsFolder);
+            var firstFile = _entries.FirstOrDefault(entry => !entry.IsFolder)?.Name;
+            SortBy("name");
+            return Task.FromResult(foldersFirst && firstFile == "大文件.bin" ? null : $"顺序：{string.Join("、", names)}");
+        });
+
+        await Step("拖放判断：同盘移动、跨盘复制、修饰键、不能拖进自己", () =>
+        {
+            // 判断逻辑不依赖真实拖动：直接给出来源路径和目标（真实拖动见 tests\manual 的手测）。
+            const Windows.ApplicationModel.DataTransfer.DataPackageOperation None = 0, Copy = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy,
+                Move = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Move, Both = Copy | Move;
+            var sub = Path.Combine(root, "子文件夹");
+            var file = Path.Combine(root, "a.txt");
+            var otherDrive = (char.ToUpperInvariant(root[0]) == 'C' ? "D" : "C") + @":\别处\x.txt";
+            var cases = new (string What, string[]? Paths, string Target, bool Ctrl, bool Shift, Windows.ApplicationModel.DataTransfer.DataPackageOperation Allowed, Windows.ApplicationModel.DataTransfer.DataPackageOperation Expected)[]
+            {
+                ("同盘默认移动", [file], sub, false, false, Both, Move),
+                ("跨盘默认复制", [otherDrive], sub, false, false, Both, Copy),
+                ("Ctrl 复制", [file], sub, true, false, Both, Copy),
+                ("Shift 跨盘也移动", [otherDrive], sub, false, true, Both, Move),
+                ("拖到自己身上", [sub], sub, false, false, Both, None),
+                ("拖进自己里面", [root], sub, false, false, Both, None),
+                ("移动到原来的文件夹", [file], root, false, false, Both, None),
+                ("来源只允许复制", [file], sub, false, false, Copy, Copy),
+                ("还没读到路径", null, sub, false, false, Both, Copy),
+            };
+            var wrong = cases.Where(c => DecideDrop(c.Paths, c.Target, c.Ctrl, c.Shift, c.Allowed) != c.Expected)
+                .Select(c => $"{c.What}：得到 {DecideDrop(c.Paths, c.Target, c.Ctrl, c.Shift, c.Allowed)}").ToList();
+            return Task.FromResult(wrong.Count == 0 ? null : string.Join("；", wrong));
+        });
+
+        await Step("时间线列出刚才的操作并可撤销", async () =>
+        {
+            await ShowPageAsync("timeline");
+            var text = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            ClosePage();
+            return text.Contains("已重命名为“项目资料”") && text.Contains("已撤销") ? null : $"时间线内容：{text[..Math.Min(text.Length, 300)]}";
+        });
+
+        await Step("回收区页面", async () =>
+        {
+            SelectPaths([Path.Combine(root, "a.txt")]);
+            await DeleteSelectionAsync();
+            await ShowPageAsync("recycle");
+            var text = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            ClosePage();
+            return text.Contains("a.txt") && text.Contains("原位置") ? null : $"回收区内容：{text[..Math.Min(text.Length, 300)]}";
+        });
+
+        await Step("预览面板显示选中项的属性", () =>
+        {
+            SelectPaths([Path.Combine(root, "大文件.bin")]);
+            var text = string.Join("\n", Texts(PreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            return Task.FromResult(text.Contains("大文件.bin") && text.Contains("4.9 KB") && text.Contains("按空格键快速预览") ? null : $"预览：{text}");
+        });
+
+        await Step("收藏夹：固定、调整顺序、取消固定", async () =>
+        {
+            var project = Path.Combine(root, "项目资料");
+            var before = _favorites.Count;
+            await PinFavoriteAsync(project);
+            if (!IsFavorite(project) || _favorites.Count != before + 1)
+                return $"固定后数量 {_favorites.Count}";
+            await MoveFavoriteAsync(project, 0);
+            if (!Same(_favorites[0].Path, project))
+                return "调整到第一位没有生效";
+            await UnpinFavoriteAsync(project);
+            return !IsFavorite(project) && _favorites.Count == before ? null : "取消固定没有生效";
+        });
+
+        await Step("文件夹树：懒加载展开与折叠", async () =>
+        {
+            await ToggleTreeNodeAsync(root);
+            var key = TreeKey(root);
+            if (!_expandedTree.Contains(key) || !_treeChildren.TryGetValue(key, out var children) || !children.Any(dir => DisplayName(dir) == "子文件夹"))
+                return "展开文件夹树后没有列出子文件夹";
+            await ToggleTreeNodeAsync(root);
+            return !_expandedTree.Contains(key) ? null : "折叠文件夹树失败";
+        });
+
+        await Step("标签：打标签、行内显示、按标签筛选、回收区恢复后仍在", async () =>
+        {
+            var note = Path.Combine(root, "说明.txt");
+            await ChangeTagsAsync([note], ["重要", "阶段1"], []);
+            if (Find("说明.txt")?.TagSummary is not { Length: > 0 } badge || !badge.Contains("重要"))
+                return $"列表行标签：{Find("说明.txt")?.TagSummary}";
+            await NavigateAsync(new Location(null, null, "重要"));
+            if (_entries.Count != 1 || _entries[0].Name != "说明.txt")
+                return $"按标签筛选结果：{string.Join("、", _entries.Select(e => e.Name))}";
+            await GoBackAsync();
+            // 删除到回收区再撤销：标签自动跟着回来。
+            SelectPaths([note]);
+            await DeleteSelectionAsync();
+            await UndoAsync();
+            return Find("说明.txt")?.Tags.Contains("重要") == true ? null : "撤销删除后标签丢失";
+        });
+
+        await Step("空格键快速预览：Markdown、CSV、文件夹与关闭", async () =>
+        {
+            var md = Path.Combine(root, "笔记.md");
+            var csv = Path.Combine(root, "清单.csv");
+            File.WriteAllText(md, "# 阶段 1 预览\n\n- 支持排版\n- 只读不锁文件\n");
+            File.WriteAllText(csv, "名称,数量\n合同,3\n发票,5\n");
+            await RefreshAsync();
+            SelectPaths([md]);
+            await ToggleQuickPreviewAsync();
+            await NextFrame();
+            var mdText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!QuickPreviewOpen || !mdText.Contains("阶段 1 预览"))
+                return $"Markdown 预览内容异常：{mdText}";
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".quickpreview.png"));
+            await OpenQuickPreviewAsync(Find("清单.csv")!);
+            var csvText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!csvText.Contains("合同") || !csvText.Contains("发票"))
+                return $"CSV 预览内容异常：{csvText}";
+            await OpenQuickPreviewAsync(Find("子文件夹")!);
+            var folderText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            CloseQuickPreview();
+            return !QuickPreviewOpen && folderText.Contains("最近修改的文件") ? null : $"文件夹预览：{folderText}";
+        });
+
+        await Step("原位整理预览、排除一项、执行并撤销", async () =>
+        {
+            await OpenOrganizeInPlaceAsync(root);
+            await NextFrame();
+            if (!OrganizeOpen || _orgPreview is null || _orgPreview.Rows.Count < 2)
+                return $"预览项数不足：{_orgPreview?.Rows.Count ?? 0}";
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".organize.png"));
+            // 排除第一项，只整理其余文件。
+            var excluded = _orgPreview.Rows[0].Source;
+            var kept = _orgPreview.Rows[1].Source;
+            _orgExcluded.Add(0);
+            var reply = await ApplyOrganizeAsync();
+            if (reply is null || !reply.Undoable)
+                return $"整理返回异常：{reply?.Message}";
+            if (!File.Exists(excluded) || File.Exists(kept))
+                return "排除项被移动，或勾选的项没有移动";
+            await UndoAsync(reply.TaskId);
+            return File.Exists(kept) && !OrganizeOpen ? null : "撤销整理后文件没有回到原处";
+        });
+
+        await Step("多标签页：新建、切换、持久化与关闭", async () =>
+        {
+            var sub = Path.Combine(root, "子文件夹");
+            await NewTabAsync(new Location(sub, null));
+            if (_tabs.Count != 2 || !Same(_folder, sub))
+                return $"新建标签页后状态异常：{_tabs.Count} / {_folder}";
+            await SwitchTabAsync(0);
+            if (!Same(_folder, root))
+                return $"切回第一个标签页失败：{_folder}";
+            var (savedTabs, _) = await _agent.CallAsync(Guixu.Ipc.SessionMethods.TabsGet, null, Guixu.Ipc.IpcJson.Default.TabStateDto);
+            if (savedTabs is null || savedTabs.Tabs.Count != 2)
+                return $"标签页未保存：{savedTabs?.Tabs.Count}";
+            await CloseTabAsync(1);
+            return _tabs.Count == 1 && Same(_folder, root) ? null : $"关闭标签页后数量 {_tabs.Count}";
+        });
+
+        // 截图：主窗口、时间线和回收区各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。
+        await Step("截图", async () =>
+        {
+            SelectPaths([Path.Combine(root, "说明.txt")]);
+            ShowToast("已把“说明.txt”移入回收区", "example");
+            await NextFrame();
+            await Task.Delay(300);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".main.png"));
+            await ShowPageAsync("timeline");
+            await Task.Delay(300);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".timeline.png"));
+            await ShowPageAsync("recycle");
+            await Task.Delay(300);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".recycle.png"));
+            ClosePage();
+            return null;
+        });
+
+        using (var process = Process.GetCurrentProcess())
+        {
+            var report = new Dictionary<string, object?>
+            {
+                ["passed"] = steps.Count(step => step["ok"] is true),
+                ["failed"] = steps.Count(step => step["ok"] is false),
+                ["steps"] = steps,
+                ["status"] = StatusText.Text,
+                ["agent"] = AgentText.Text,
+                ["workingSetMB"] = Math.Round(process.WorkingSet64 / 1048576.0, 1),
+            };
+            File.WriteAllText(reportPath, JsonSerializer.Serialize(report, new JsonSerializerOptions
+            {
+                WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            }));
+        }
+        Close();
+    }
+
+    private async Task SaveShotAsync(string path)
+    {
+        var bitmap = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+        await bitmap.RenderAsync(Root);
+        var pixels = await bitmap.GetPixelsAsync();
+        using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+        var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
+            (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels));
+        await encoder.FlushAsync();
+        stream.Seek(0);
+        await using var file = File.Create(path);
+        await System.IO.WindowsRuntimeStreamExtensions.AsStreamForRead(stream).CopyToAsync(file);
+    }
+
+    private static IEnumerable<string> Texts(Microsoft.UI.Xaml.DependencyObject? node)
+    {
+        if (node is null)
+            yield break;
+        if (node is Microsoft.UI.Xaml.Controls.TextBlock { Text.Length: > 0 } text)
+            yield return text.Text;
+        if (node is Microsoft.UI.Xaml.Controls.ScrollViewer { Content: Microsoft.UI.Xaml.DependencyObject content })
+        {
+            foreach (var inner in Texts(content))
+                yield return inner;
+            yield break;
+        }
+        if (node is Microsoft.UI.Xaml.Controls.ContentControl { Content: Microsoft.UI.Xaml.DependencyObject held })
+        {
+            foreach (var inner in Texts(held))
+                yield return inner;
+        }
+        if (node is Microsoft.UI.Xaml.Controls.Border { Child: { } child })
+        {
+            foreach (var inner in Texts(child))
+                yield return inner;
+        }
+        if (node is Microsoft.UI.Xaml.Controls.Panel panel)
+        {
+            foreach (var element in panel.Children)
+            {
+                foreach (var inner in Texts(element))
+                    yield return inner;
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Guixu.Agent/Guixu.Agent.csproj" />
+    <Project Path="src/Guixu.App/Guixu.App.csproj">
+      <Platform Project="x64" />
+    </Project>
+    <Project Path="src/Guixu.Core/Guixu.Core.csproj" />
+    <Project Path="src/Guixu.Ipc/Guixu.Ipc.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Guixu.Core.Tests/Guixu.Core.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,469 @@
+using System.Buffers.Binary;
+using System.Security.Principal;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Guixu.Ipc;
+
+/// <summary>
+/// 后台服务与界面进程之间的消息。只有三类：请求、响应、事件。
+/// 线上格式是 4 字节小端长度加 UTF-8 JSON。
+/// </summary>
+public sealed class IpcMessage
+{
+    public const int ProtocolVersion = 1;
+
+    [JsonPropertyName("v")] public int Version { get; set; } = ProtocolVersion;
+    /// <summary>request、response 或 event。</summary>
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    /// <summary>请求编号；响应带回同一个编号，事件为 0。</summary>
+    [JsonPropertyName("id")] public long Id { get; set; }
+    [JsonPropertyName("method")] public string Method { get; set; } = "";
+    [JsonPropertyName("payload")] public JsonElement? Payload { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+
+    public static IpcMessage Request(long id, string method, JsonElement? payload = null) =>
+        new() { Kind = "request", Id = id, Method = method, Payload = payload };
+
+    public IpcMessage Reply(JsonElement? payload = null) =>
+        new() { Kind = "response", Id = Id, Method = Method, Payload = payload };
+
+    public IpcMessage Fail(string error) =>
+        new() { Kind = "response", Id = Id, Method = Method, Error = error };
+}
+
+public static class Methods
+{
+    /// <summary>握手：返回协议版本、服务版本和进程号。</summary>
+    public const string Ping = "ping";
+    /// <summary>最近的操作记录摘要。</summary>
+    public const string HistoryList = "history.list";
+    /// <summary>请求后台服务退出。</summary>
+    public const string Shutdown = "shutdown";
+    /// <summary>全局搜索。请求 <see cref="SearchRequest"/>，响应 <see cref="SearchReply"/>。</summary>
+    public const string Search = "search";
+    /// <summary>告诉后台服务某个搜索结果被打开了，之后它会靠前。请求 <see cref="PathRequest"/>。</summary>
+    public const string SearchUsed = "search.used";
+    /// <summary>索引状态：范围、条目数、是否正在扫描。响应 <see cref="IndexStatus"/>。</summary>
+    public const string IndexStatus = "index.status";
+    /// <summary>增加一个索引范围并在后台扫描。请求 <see cref="PathRequest"/>，立即返回 <see cref="IndexStatus"/>。</summary>
+    public const string IndexAddRoot = "index.addRoot";
+    /// <summary>取消一个索引范围并删掉它的索引内容。请求 <see cref="PathRequest"/>。</summary>
+    public const string IndexRemoveRoot = "index.removeRoot";
+    /// <summary>在后台重新扫描一个范围；不给路径则全部。请求 <see cref="PathRequest"/>。</summary>
+    public const string IndexRescan = "index.rescan";
+}
+
+/// <summary>文件操作类请求。全部经后台服务的统一操作引擎执行，一次一个，都可以撤销（彻底删除除外）。</summary>
+public static class OpMethods
+{
+    /// <summary>parent，name 可省（默认“新建文件夹”）。</summary>
+    public const string NewFolder = "op.newFolder";
+    /// <summary>parent，name。</summary>
+    public const string NewFile = "op.newFile";
+    /// <summary>path，name。</summary>
+    public const string Rename = "op.rename";
+    /// <summary>paths，destination，collision 可省（keep_both | skip）。</summary>
+    public const string Move = "op.move";
+    public const string Copy = "op.copy";
+    /// <summary>paths：删除到回收区。</summary>
+    public const string Delete = "op.delete";
+    /// <summary>paths：彻底删除，不能撤销。界面必须先单独确认。</summary>
+    public const string Purge = "op.purge";
+    /// <summary>taskId 可省：省略时撤销最近一条还能撤销的操作。</summary>
+    public const string Undo = "op.undo";
+    /// <summary>最近的操作记录。</summary>
+    public const string History = "op.history";
+    /// <summary>text 可省：回收区清单。</summary>
+    public const string RecycleList = "recycle.list";
+    /// <summary>ids。</summary>
+    public const string RecycleRestore = "recycle.restore";
+    /// <summary>ids：从回收区彻底删除；不给 ids 时清空回收区。</summary>
+    public const string RecyclePurge = "recycle.purge";
+
+    public static bool IsMutation(string method) =>
+        method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge or OrganizeMethods.Apply;
+}
+
+/// <summary>标签：查看和修改文件和文件夹的标签。改动只由后台服务写入。</summary>
+public static class TagMethods
+{
+    public const string Summary = "tags.summary";
+    public const string InFolder = "tags.inFolder";
+    public const string For = "tags.for";
+    public const string Items = "tags.items";
+    public const string Change = "tags.change";
+    public const string Rename = "tags.rename";
+    public const string Delete = "tags.delete";
+}
+
+/// <summary>指定目标整理与原位整理：预览、确认执行，以及托管库列表。</summary>
+public static class OrganizeMethods
+{
+    public const string Libraries = "organize.libraries";
+    public const string CreateLibrary = "organize.createLibrary";
+    public const string Preview = "organize.preview";
+    public const string Apply = "organize.apply";
+}
+
+/// <summary>界面会话状态（多标签页恢复）。</summary>
+public static class SessionMethods
+{
+    public const string TabsGet = "session.tabs.get";
+    public const string TabsSave = "session.tabs.save";
+}
+
+public sealed class TagRequest
+{
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
+    [JsonPropertyName("tag")] public string? Tag { get; set; }
+    [JsonPropertyName("from")] public string? From { get; set; }
+    [JsonPropertyName("to")] public string? To { get; set; }
+    [JsonPropertyName("add")] public List<string>? Add { get; set; }
+    [JsonPropertyName("remove")] public List<string>? Remove { get; set; }
+}
+
+public sealed class TagCountDto
+{
+    [JsonPropertyName("tag")] public string Tag { get; set; } = "";
+    [JsonPropertyName("count")] public int Count { get; set; }
+}
+
+public sealed class TagSummaryReply
+{
+    [JsonPropertyName("tags")] public List<TagCountDto> Tags { get; set; } = [];
+}
+
+public sealed class FolderTagsReply
+{
+    [JsonPropertyName("items")] public Dictionary<string, List<string>> Items { get; set; } = [];
+}
+
+public sealed class TaggedItemDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("folder")] public bool Folder { get; set; }
+    [JsonPropertyName("missing")] public bool Missing { get; set; }
+    [JsonPropertyName("tags")] public List<string> Tags { get; set; } = [];
+}
+
+public sealed class TagItemsReply
+{
+    [JsonPropertyName("items")] public List<TaggedItemDto> Items { get; set; } = [];
+}
+
+public sealed class LibraryDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("standard")] public string Standard { get; set; } = "";
+    [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
+    [JsonPropertyName("rules")] public int Rules { get; set; }
+}
+
+public sealed class LibrariesReply
+{
+    [JsonPropertyName("libraries")] public List<LibraryDto> Libraries { get; set; } = [];
+}
+
+public sealed class CreateLibraryRequest
+{
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("standard")] public string? Standard { get; set; }
+    [JsonPropertyName("template")] public string? Template { get; set; }
+}
+
+public sealed class OrganizePreviewRequest
+{
+    /// <summary>in_place（原位整理）、library（整理到已有托管库）或 folder（整理到任意文件夹）。</summary>
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "in_place";
+    [JsonPropertyName("folder")] public string? Folder { get; set; }
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
+    /// <summary>原位整理方式：type、date 或 type_date。</summary>
+    [JsonPropertyName("mode")] public string? Mode { get; set; }
+    [JsonPropertyName("extensions")] public string? Extensions { get; set; }
+    [JsonPropertyName("profileId")] public string? ProfileId { get; set; }
+    [JsonPropertyName("destination")] public string? Destination { get; set; }
+    [JsonPropertyName("standard")] public string? Standard { get; set; }
+    [JsonPropertyName("recursive")] public bool Recursive { get; set; }
+    [JsonPropertyName("preserveTree")] public bool PreserveTree { get; set; }
+}
+
+public sealed class OrganizeRowDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("relativeTarget")] public string RelativeTarget { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("reason")] public string? Reason { get; set; }
+    [JsonPropertyName("conflict")] public string? Conflict { get; set; }
+    [JsonPropertyName("signature")] public long[] Signature { get; set; } = [];
+}
+
+public sealed class SkippedDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+}
+
+public sealed class OrganizePreviewReply
+{
+    [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("rows")] public List<OrganizeRowDto> Rows { get; set; } = [];
+    [JsonPropertyName("skipped")] public List<SkippedDto> Skipped { get; set; } = [];
+}
+
+public sealed class OrganizeApplyRequest
+{
+    [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("rows")] public List<OrganizeRowDto> Rows { get; set; } = [];
+}
+
+public sealed class TabEntryDto
+{
+    [JsonPropertyName("folder")] public string? Folder { get; set; }
+    [JsonPropertyName("query")] public string? Query { get; set; }
+    [JsonPropertyName("tag")] public string? Tag { get; set; }
+}
+
+public sealed class TabStateDto
+{
+    [JsonPropertyName("active")] public int Active { get; set; }
+    [JsonPropertyName("tabs")] public List<TabEntryDto> Tabs { get; set; } = [];
+}
+
+/// <summary>收藏夹（侧栏里固定的文件夹）。改动只由后台服务写入。</summary>
+public static class PlaceMethods
+{
+    /// <summary>列出收藏夹，响应 <see cref="PlacesReply"/>。顺带按文件身份找回改名或移动过的文件夹。</summary>
+    public const string List = "places.list";
+    /// <summary>path，index 可省。</summary>
+    public const string Pin = "places.pin";
+    /// <summary>path。</summary>
+    public const string Unpin = "places.unpin";
+    /// <summary>path，index：调整顺序。</summary>
+    public const string Move = "places.move";
+    /// <summary>path，newPath：找不到的收藏重新指向另一个文件夹。</summary>
+    public const string Relocate = "places.relocate";
+}
+
+public sealed class PlaceRequest
+{
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("index")] public int? Index { get; set; }
+    [JsonPropertyName("newPath")] public string? NewPath { get; set; }
+}
+
+public sealed class PlaceDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("missing")] public bool Missing { get; set; }
+    [JsonPropertyName("moved")] public bool Moved { get; set; }
+}
+
+public sealed class PlacesReply
+{
+    [JsonPropertyName("items")] public List<PlaceDto> Items { get; set; } = [];
+    /// <summary>收藏夹保存过没有；没有时界面放入默认的常用位置。</summary>
+    [JsonPropertyName("initialized")] public bool Initialized { get; set; }
+}
+
+public sealed class OpRequest
+{
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("destination")] public string? Destination { get; set; }
+    [JsonPropertyName("parent")] public string? Parent { get; set; }
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("ids")] public List<string>? Ids { get; set; }
+    [JsonPropertyName("taskId")] public string? TaskId { get; set; }
+    [JsonPropertyName("collision")] public string? Collision { get; set; }
+    [JsonPropertyName("text")] public string? Text { get; set; }
+}
+
+public sealed class OpItemDto
+{
+    [JsonPropertyName("op")] public string Op { get; set; } = "";
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class OpReply
+{
+    [JsonPropertyName("taskId")] public string TaskId { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    /// <summary>一句话结果，界面直接显示。</summary>
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("items")] public List<OpItemDto> Items { get; set; } = [];
+    /// <summary>这条记录现在还能不能撤销。</summary>
+    [JsonPropertyName("undoable")] public bool Undoable { get; set; }
+}
+
+public sealed class OpHistoryEntry
+{
+    [JsonPropertyName("taskId")] public string TaskId { get; set; } = "";
+    [JsonPropertyName("time")] public string Time { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("undoable")] public bool Undoable { get; set; }
+}
+
+public sealed class RecycleEntryDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("original")] public string Original { get; set; } = "";
+    [JsonPropertyName("folder")] public bool Folder { get; set; }
+    [JsonPropertyName("size")] public long Size { get; set; }
+    /// <summary>删除时间（Unix 秒）。</summary>
+    [JsonPropertyName("deleted")] public double Deleted { get; set; }
+}
+
+public sealed class RecycleReply
+{
+    [JsonPropertyName("entries")] public List<RecycleEntryDto> Entries { get; set; } = [];
+    [JsonPropertyName("totalSize")] public long TotalSize { get; set; }
+}
+
+public sealed class SearchRequest
+{
+    /// <summary>搜索条里的原始输入，词和筛选写法都在里面。</summary>
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+    [JsonPropertyName("limit")] public int Limit { get; set; } = 50;
+}
+
+public sealed class SearchHitDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("folder")] public bool Folder { get; set; }
+    [JsonPropertyName("size")] public long Size { get; set; }
+    /// <summary>修改时间，Unix 纪元起的纳秒数。</summary>
+    [JsonPropertyName("mtime")] public long Mtime { get; set; }
+}
+
+public sealed class SearchReply
+{
+    [JsonPropertyName("hits")] public List<SearchHitDto> Hits { get; set; } = [];
+    /// <summary>匹配总数，可能多于返回的条数。</summary>
+    [JsonPropertyName("total")] public int Total { get; set; }
+    /// <summary>这次搜索里没有生效的部分的说明；没有时省略。</summary>
+    [JsonPropertyName("note")] public string? Note { get; set; }
+    /// <summary>后台服务处理这次搜索用的时间，微秒。</summary>
+    [JsonPropertyName("micros")] public long Micros { get; set; }
+}
+
+public sealed class PathRequest
+{
+    [JsonPropertyName("path")] public string? Path { get; set; }
+}
+
+public sealed class IndexStatus
+{
+    [JsonPropertyName("roots")] public List<string> Roots { get; set; } = [];
+    [JsonPropertyName("count")] public int Count { get; set; }
+    [JsonPropertyName("memoryBytes")] public long MemoryBytes { get; set; }
+    [JsonPropertyName("scanning")] public bool Scanning { get; set; }
+    /// <summary>最近一次后台扫描的错误；没有时省略。</summary>
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class PingReply
+{
+    [JsonPropertyName("protocol")] public int Protocol { get; set; }
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("pid")] public int ProcessId { get; set; }
+    /// <summary>启动时中断恢复核对过的任务数。</summary>
+    [JsonPropertyName("recovered")] public int Recovered { get; set; }
+}
+
+public sealed class TaskSummary
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("time")] public string Time { get; set; } = "";
+    [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("items")] public int Items { get; set; }
+}
+
+[JsonSerializable(typeof(IpcMessage))]
+[JsonSerializable(typeof(PingReply))]
+[JsonSerializable(typeof(List<TaskSummary>))]
+[JsonSerializable(typeof(SearchRequest))]
+[JsonSerializable(typeof(SearchReply))]
+[JsonSerializable(typeof(PathRequest))]
+[JsonSerializable(typeof(IndexStatus))]
+[JsonSerializable(typeof(OpRequest))]
+[JsonSerializable(typeof(OpReply))]
+[JsonSerializable(typeof(List<OpHistoryEntry>))]
+[JsonSerializable(typeof(RecycleReply))]
+[JsonSerializable(typeof(PlaceRequest))]
+[JsonSerializable(typeof(PlacesReply))]
+[JsonSerializable(typeof(TagRequest))]
+[JsonSerializable(typeof(TagSummaryReply))]
+[JsonSerializable(typeof(FolderTagsReply))]
+[JsonSerializable(typeof(TagItemsReply))]
+[JsonSerializable(typeof(LibrariesReply))]
+[JsonSerializable(typeof(CreateLibraryRequest))]
+[JsonSerializable(typeof(OrganizePreviewRequest))]
+[JsonSerializable(typeof(OrganizePreviewReply))]
+[JsonSerializable(typeof(OrganizeApplyRequest))]
+[JsonSerializable(typeof(TabStateDto))]
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+public sealed partial class IpcJson : JsonSerializerContext
+{
+    public static JsonElement Element<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info) =>
+        JsonSerializer.SerializeToElement(value, info);
+}
+
+public static class PipeNames
+{
+    /// <summary>每个 Windows 用户一条管道；服务端另外限制只有当前用户可以连接。</summary>
+    public static string ForCurrentUser(string? suffix = null)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return $"guixu-agent-{identity.User?.Value ?? Environment.UserName}{(suffix is null ? "" : "-" + suffix)}";
+    }
+}
+
+public static class Framing
+{
+    public const int MaxMessageBytes = 16 * 1024 * 1024;
+
+    public static async Task WriteAsync(Stream stream, IpcMessage message, CancellationToken cancellation = default)
+    {
+        var body = JsonSerializer.SerializeToUtf8Bytes(message, IpcJson.Default.IpcMessage);
+        if (body.Length > MaxMessageBytes)
+            throw new InvalidDataException("消息超过长度上限。");
+        var frame = new byte[4 + body.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(frame, body.Length);
+        body.CopyTo(frame, 4);
+        await stream.WriteAsync(frame, cancellation);
+        await stream.FlushAsync(cancellation);
+    }
+
+    /// <summary>读取一条消息；对端正常关闭连接时返回 null。</summary>
+    public static async Task<IpcMessage?> ReadAsync(Stream stream, CancellationToken cancellation = default)
+    {
+        var header = new byte[4];
+        var read = await stream.ReadAtLeastAsync(header, 4, throwOnEndOfStream: false, cancellation);
+        if (read == 0)
+            return null;
+        if (read < 4)
+            throw new EndOfStreamException("消息头不完整。");
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        if (length is <= 0 or > MaxMessageBytes)
+            throw new InvalidDataException($"消息长度无效：{length}");
+        var body = new byte[length];
+        await stream.ReadExactlyAsync(body, cancellation);
+        return JsonSerializer.Deserialize(body, IpcJson.Default.IpcMessage)
+            ?? throw new InvalidDataException("消息为空。");
+    }
+}
