@@ -37,6 +37,8 @@ public sealed partial class MainWindow
         await RefreshAsync();
         if (method is OpMethods.Delete or OpMethods.Purge)
             await UpdateRecycleSizeAsync();
+        if (method is OpMethods.Delete or OpMethods.Purge or OpMethods.Rename or OpMethods.Move)
+            await LoadTagSummaryAsync();
         return reply;
     }
 
@@ -56,6 +58,7 @@ public sealed partial class MainWindow
         ShowToast(reply.Message, warning: reply.Message.Contains("保留"));
         await RefreshAsync();
         await UpdateRecycleSizeAsync();
+        await LoadTagSummaryAsync();
         if (_page.Length > 0)
             await ShowPageAsync(_page);
     }
@@ -515,8 +518,23 @@ public sealed partial class MainWindow
         var selected = Selected();
         if (onItems)
         {
+            var paths = selected.Select(entry => entry.Path).ToList();
             if (selected.Count == 1)
+            {
                 Add("打开", Glyph.Open, () => OpenEntryAsync(selected[0]), "Enter");
+                Add("快速预览", Glyph.Search, () => OpenQuickPreviewAsync(selected[0]), "Space");
+                if (selected[0].IsFolder)
+                {
+                    Add("在新标签页中打开", Glyph.Add, () => NewTabAsync(new Location(selected[0].Path, null)));
+                    if (IsFavorite(selected[0].Path))
+                        Add("从收藏夹移除", Glyph.Cancel, () => UnpinFavoriteAsync(selected[0].Path));
+                    else
+                        Add("固定到收藏夹", Glyph.Pin, () => PinFavoriteAsync(selected[0].Path));
+                    Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(selected[0].Path));
+                }
+            }
+            Add("整理到…", Glyph.Wand, () => OpenOrganizeToTargetAsync(paths));
+            Add("编辑标签…", Glyph.Tag, () => EditTagsDialogAsync(paths));
             Add("在资源管理器中显示", Glyph.Folder, () =>
             {
                 Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{selected[0].Path}\"") { UseShellExecute = true })?.Dispose();
@@ -548,6 +566,15 @@ public sealed partial class MainWindow
                 create.Items.Add(item);
             menu.Items.Add(create);
             Add("粘贴", Glyph.Paste, PasteAsync, "Ctrl+V", _folder.Length > 0);
+            Separator();
+            Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(_folder), enabled: _folder.Length > 0);
+            if (_folder.Length > 0)
+            {
+                if (IsFavorite(_folder))
+                    Add("从收藏夹移除", Glyph.Cancel, () => UnpinFavoriteAsync(_folder));
+                else
+                    Add("固定当前文件夹到收藏夹", Glyph.Pin, () => PinFavoriteAsync(_folder));
+            }
             Separator();
             Add("刷新", Glyph.Refresh, RefreshAsync, "F5");
             Add("在资源管理器中打开", Glyph.Folder, () =>

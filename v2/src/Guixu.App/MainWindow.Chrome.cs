@@ -71,14 +71,18 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(sort, "排序与显示");
         sort.Click += (_, _) => sort.Flyout = SortMenu();
         sort.Flyout = SortMenu();
-        var row = Ui.Columns("auto,auto,auto,auto,auto,auto,*,auto,auto", Space1,
+        var organize = _ui.Primary("整理此文件夹", Glyph.Wand);
+        ToolTipService.SetToolTip(organize, "预览并按类型或月份整理当前文件夹，可撤销");
+        organize.Click += async (_, _) => await OpenOrganizeInPlaceAsync(_folder);
+        _tools["organize"] = organize;
+        var row = Ui.Columns("auto,auto,auto,auto,auto,auto,*,auto,auto,auto", Space1,
             create,
             Tool("cut", "剪切", Glyph.Cut, () => ToClipboardAsync(cut: true), "剪切（Ctrl+X）"),
             Tool("copy", "复制", Glyph.Copy, () => ToClipboardAsync(cut: false), "复制（Ctrl+C）"),
             Tool("paste", "粘贴", Glyph.Paste, PasteAsync, "粘贴（Ctrl+V）"),
             Tool("rename", "重命名", Glyph.Rename, () => BeginRenameAsync(), "重命名（F2）"),
             Tool("delete", "删除", Glyph.Delete, DeleteSelectionAsync, "移入回收区（Delete）；彻底删除用 Shift+Delete"),
-            new Border(), undo, sort);
+            new Border(), undo, sort, organize);
         row.VerticalAlignment = VerticalAlignment.Center;
         ToolbarRow.Children.Clear();
         ToolbarRow.Children.Add(row);
@@ -90,7 +94,7 @@ public sealed partial class MainWindow
         if (_tools.Count == 0)
             return;
         var selected = FileList.SelectedItems.Count;
-        _tools["new"].IsEnabled = _tools["paste"].IsEnabled = _folder.Length > 0;
+        _tools["new"].IsEnabled = _tools["paste"].IsEnabled = _tools["organize"].IsEnabled = _folder.Length > 0;
         _tools["cut"].IsEnabled = _tools["copy"].IsEnabled = _tools["delete"].IsEnabled = selected > 0;
         _tools["rename"].IsEnabled = selected == 1;
     }
@@ -120,6 +124,7 @@ public sealed partial class MainWindow
     {
         _descending = key == _sort ? !_descending : key is "modified" or "size";
         _sort = key;
+        SyncActiveTab();
         BuildListHeader();
         var selected = SelectedPaths().ToHashSet(StringComparer.OrdinalIgnoreCase);
         var rows = _entries.ToList();
@@ -146,56 +151,7 @@ public sealed partial class MainWindow
         Add(3, "修改时间", "modified", true);
     }
 
-    // ── 侧栏 ─────────────────────────────────────────────────
-
-    private void BuildSidebar()
-    {
-        var p = _ui.P;
-        SidebarTop.Children.Clear();
-        SidebarBottom.Children.Clear();
-        SidebarTop.Children.Add(_ui.SidebarHeading("常用位置"));
-        foreach (var place in _places)
-        {
-            var item = _ui.SidebarItem(place.Glyph, place.Name, _page.Length == 0 && Same(_folder, place.Path));
-            SidebarTop.Children.Add(Clickable(item, () => NavigateAsync(new Location(place.Path, null)), place.Path));
-        }
-        SidebarTop.Children.Add(_ui.SidebarHeading("此电脑"));
-        foreach (var drive in _drives)
-        {
-            var used = drive.Total > 0 ? 1 - (double)drive.Free / drive.Total : 0;
-            var selected = _page.Length == 0 && Same(_folder, drive.Path);
-            var item = new Border
-            {
-                Padding = new Thickness(Space2, Space1, Space2, Space2),
-                CornerRadius = RadiusSmall,
-                Background = selected ? Ui.Brush(p.AccentSubtle) : Transparent,
-                Child = Ui.V(Space1,
-                    Ui.Columns("20,*,auto", Space2, _ui.Icon(Glyph.Drive, 15, selected ? p.Accent : (Color?)null), _ui.Text(drive.Name, bold: selected), _ui.Caption($"剩余 {Format.Size(drive.Free)}")),
-                    _ui.Meter(used, used > 0.9 ? p.Danger : p.Accent)),
-            };
-            SidebarTop.Children.Add(Clickable(item, () => NavigateAsync(new Location(drive.Path, null)), drive.Path));
-        }
-        SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.History, "时间线", _page == "timeline"), () => ShowPageAsync("timeline")));
-        var recycleSize = _recycleBytes > 0 ? _ui.Caption(Format.Size(_recycleBytes)) : null;
-        SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.Recycle, "回收区", _page == "recycle", trailing: recycleSize), () => ShowPageAsync("recycle")));
-    }
-
-    /// <summary>侧栏项：悬停变底色，点击执行；给了路径的还能接收拖放。</summary>
-    private Border Clickable(Border visual, Func<Task> action, string? dropTarget = null)
-    {
-        var resting = visual.Background;
-        var idle = resting is SolidColorBrush { Color.A: 0 } || resting is null;
-        visual.PointerEntered += (_, _) =>
-        {
-            if (idle)
-                visual.Background = Ui.Brush(_ui.P.Hover);
-        };
-        visual.PointerExited += (_, _) => visual.Background = resting;
-        visual.Tapped += async (_, _) => await action();
-        if (dropTarget is not null)
-            AttachDropTarget(visual, dropTarget);
-        return visual;
-    }
+    // ── 侧栏数据刷新（绘制在 MainWindow.Sidebar.cs） ─────────
 
     private async Task ReloadDrivesAsync()
     {
@@ -297,6 +253,8 @@ public sealed partial class MainWindow
             OpKind.Delete => (Glyph.Delete, p.Warning),
             OpKind.Restore => (Glyph.Restore, p.Success),
             OpKind.Purge => (Glyph.Delete, p.Danger),
+            OpKind.Organize => (Glyph.Wand, p.Accent),
+            OpKind.Expire => (Glyph.Clock, p.TextSecondary),
             _ => (Glyph.History, p.TextSecondary),
         };
         var icon = new Border
@@ -390,6 +348,7 @@ public sealed partial class MainWindow
         else
             ShowToast(reply.Message, reply.Undoable ? reply.TaskId : null, warning: reply.Status != "completed");
         await UpdateRecycleSizeAsync();
+        await LoadTagSummaryAsync();
         await ShowPageAsync("recycle");
     }
 }

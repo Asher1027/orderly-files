@@ -12,11 +12,17 @@ public static class OpSummary
         var cancelled = record.Items.Count(item => item.Status == ItemStatus.Cancelled);
         string? only = record.Items.Count == 1 ? Name(record.Items[0]) : null;
 
+        var toSystemBin = record.Items.Count(item => item.Status == OpStatus.Done && item.Op == OpKind.SystemBin);
         var head = record.Kind switch
         {
             OpKind.NewFolder or OpKind.NewFile => done > 0 ? $"已新建“{Path.GetFileName(record.Items[0].Target)}”" : null,
             OpKind.Rename => done > 0 ? $"已重命名为“{Path.GetFileName(record.Items[0].Target)}”" : null,
+            OpKind.Delete when toSystemBin > 0 && toSystemBin == done =>
+                $"已把{Count(only, done)}移入 Windows 回收站（这个位置不能使用归序回收区），要还原请到 Windows 回收站",
+            OpKind.Delete when toSystemBin > 0 =>
+                $"已把{Count(only, done)}移入回收区，其中 {toSystemBin} 个在 Windows 回收站",
             OpKind.Delete => done > 0 ? $"已把{Count(only, done)}移入回收区" : null,
+            OpKind.Expire => done > 0 ? $"回收区里{Count(only, done)}已到保留期，转入 Windows 回收站" : null,
             OpKind.Restore => done > 0 ? $"已恢复{Count(only, done)}" : null,
             OpKind.Purge => done > 0 ? $"已彻底删除{Count(only, done)}" : null,
             _ => done > 0 ? $"已{OpKind.Label(record.Kind)}{Count(only, done)}" : null,

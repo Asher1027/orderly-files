@@ -224,4 +224,75 @@ public sealed class IpcTests : IDisposable
             Assert.Equal(JsonValueKind.Object, JsonSerializer.SerializeToElement(record, GuixuJson.Compact.TaskRecord).ValueKind);
         });
     }
+
+    [Fact]
+    public void Places_tags_organize_and_tabs_work_through_the_server()
+    {
+        var work = _temp.Dir("工作区");
+        var libDir = _temp.Dir("目标库");
+        var a = Put(work, "合同.pdf", "pdf");
+        var b = Put(work, "照片.jpg", "jpg");
+        var data = _temp.Dir("data");
+        var recycle = _temp.Dir("recycle");
+        var tags = new FileTags(Path.Combine(data, "tags.sqlite3"));
+        var operations = new OperationEngine(data, recycleLocator: _ => recycle, tags: tags);
+        var favorites = new Favorites(Path.Combine(data, "favorites.json"));
+        var registry = new Registry(Path.Combine(data, "managed.json"));
+        var tabs = new TabSession(Path.Combine(data, "tabs.json"));
+        var server = new AgentServer(new Organizer(_temp.At("history")), "unused", "2.0.0-test", 0,
+            operations: operations, favorites: favorites, tags: tags, registry: registry, tabs: tabs);
+        long id = 0;
+
+        T Call<T>(string method, JsonElement? payload, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info)
+        {
+            var reply = server.Handle(IpcMessage.Request(++id, method, payload));
+            Assert.Null(reply.Error);
+            return reply.Payload!.Value.Deserialize(info)!;
+        }
+
+        // 收藏夹：固定、列表、调整顺序、取消固定。
+        var pinned = Call(PlaceMethods.Pin, IpcJson.Element(new PlaceRequest { Path = work }, IpcJson.Default.PlaceRequest), IpcJson.Default.PlacesReply);
+        Assert.True(pinned.Initialized);
+        Assert.True(Paths.Same(work, Assert.Single(pinned.Items).Path));
+
+        // 标签：打标签、按文件夹读、按标签列出。
+        var summary = Call(TagMethods.Change, IpcJson.Element(new TagRequest { Paths = [a], Add = ["重要", "合同"] }, IpcJson.Default.TagRequest), IpcJson.Default.TagSummaryReply);
+        Assert.Equal(2, summary.Tags.Count);
+        var inFolder = Call(TagMethods.InFolder, IpcJson.Element(new TagRequest { Path = work }, IpcJson.Default.TagRequest), IpcJson.Default.FolderTagsReply);
+        Assert.Equal(["重要", "合同"], inFolder.Items["合同.pdf"]);
+
+        // 托管库与指定目标整理预览 + 排除一项 + 确认执行 + 撤销。
+        var libs = Call(OrganizeMethods.CreateLibrary, IpcJson.Element(new CreateLibraryRequest { Name = "办公资料", Path = libDir, Standard = Standards.FileType }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
+        var lib = Assert.Single(libs.Libraries);
+        var preview = Call(OrganizeMethods.Preview, IpcJson.Element(new OrganizePreviewRequest { Kind = "library", ProfileId = lib.Id, Paths = [a, b] }, IpcJson.Default.OrganizePreviewRequest), IpcJson.Default.OrganizePreviewReply);
+        Assert.Equal(2, preview.Rows.Count);
+
+        // 用户只勾选合同.pdf，排除照片.jpg。
+        var onlyPdf = preview.Rows.Where(row => Path.GetFileName(row.Source) == "合同.pdf").ToList();
+        var applied = Call(OrganizeMethods.Apply, IpcJson.Element(new OrganizeApplyRequest { Root = preview.Root, Rows = onlyPdf }, IpcJson.Default.OrganizeApplyRequest), IpcJson.Default.OpReply);
+        Assert.Equal("organize", applied.Kind);
+        Assert.True(applied.Undoable);
+        Assert.True(File.Exists(onlyPdf[0].Target));
+        Assert.True(File.Exists(b));
+        // 标签自动跟随移动后的文件。
+        var tagged = Call(TagMethods.Items, IpcJson.Element(new TagRequest { Tag = "重要" }, IpcJson.Default.TagRequest), IpcJson.Default.TagItemsReply);
+        Assert.True(Paths.Same(onlyPdf[0].Target, Assert.Single(tagged.Items).Path));
+
+        // 撤销整理：文件回到工作区，标签随之回去。
+        var undone = Call(OpMethods.Undo, IpcJson.Element(new OpRequest { TaskId = applied.TaskId }, IpcJson.Default.OpRequest), IpcJson.Default.OpReply);
+        Assert.Contains("已撤销整理", undone.Message);
+        Assert.True(File.Exists(a));
+
+        // 标签页会话保存与恢复。
+        var saved = server.Handle(IpcMessage.Request(++id, SessionMethods.TabsSave, IpcJson.Element(new TabStateDto
+        {
+            Active = 1,
+            Tabs = [new TabEntryDto { Folder = work }, new TabEntryDto { Tag = "重要" }],
+        }, IpcJson.Default.TabStateDto)));
+        Assert.Null(saved.Error);
+        var restoredTabs = Call(SessionMethods.TabsGet, null, IpcJson.Default.TabStateDto);
+        Assert.Equal(1, restoredTabs.Active);
+        Assert.Equal(2, restoredTabs.Tabs.Count);
+        Assert.Equal("重要", restoredTabs.Tabs[1].Tag);
+    }
 }

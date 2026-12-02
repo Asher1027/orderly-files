@@ -16,11 +16,22 @@ public sealed class IndexHost : IDisposable
     public bool Scanning => Volatile.Read(ref _scanning) > 0;
 
     /// <param name="catalog">托管库索引；给出后全局搜索支持 #标签 筛选。</param>
-    public IndexHost(string databasePath, TimeSpan? notificationDelay = null, Catalog? catalog = null)
+    /// <param name="tags">2.0 标签库；给出后所有文件夹里的标签都参与 #标签 筛选。</param>
+    public IndexHost(string databasePath, TimeSpan? notificationDelay = null, Catalog? catalog = null, FileTags? tags = null)
     {
         Index = new SearchIndex(databasePath);
-        if (catalog is not null)
-            Index.TagPaths = catalog.PathsWithTag;
+        if (catalog is not null || tags is not null)
+        {
+            Index.TagPaths = tag =>
+            {
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (tags is not null)
+                    paths.UnionWith(tags.PathsWithTag(tag));
+                if (catalog is not null)
+                    paths.UnionWith(catalog.PathsWithTag(tag));
+                return paths;
+            };
+        }
         _watcher = new IndexWatcher(Index, notificationDelay);
     }
 

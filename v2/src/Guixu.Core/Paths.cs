@@ -70,29 +70,12 @@ public static class Paths
         return path.Length > root.Length ? path.TrimEnd('\\', '/') : path;
     }
 
-    private static unsafe string FinalPath(string path)
+    private static string FinalPath(string path)
     {
         using var handle = Native.CreateFile(Native.LongPath(path), 0, Native.ShareAll, 0,
             Native.OpenExisting, Native.BackupSemantics, 0);
         if (handle.IsInvalid)
             throw Native.Error(Marshal.GetLastPInvokeError(), path);
-        var buffer = new char[1024];
-        while (true)
-        {
-            uint length;
-            fixed (char* pointer = buffer)
-                length = Native.GetFinalPathNameByHandle(handle, pointer, (uint)buffer.Length, 0);
-            if (length == 0)
-                throw Native.Error(Marshal.GetLastPInvokeError(), path);
-            if (length >= buffer.Length)
-            {
-                buffer = new char[length + 1];
-                continue;
-            }
-            var result = new string(buffer, 0, (int)length);
-            if (result.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
-                return @"\\" + result[8..];
-            return result.StartsWith(@"\\?\", StringComparison.Ordinal) ? result[4..] : result;
-        }
+        return Native.FinalPath(handle, path);
     }
 }

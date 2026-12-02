@@ -81,7 +81,194 @@ public static class OpMethods
     /// <summary>ids：从回收区彻底删除；不给 ids 时清空回收区。</summary>
     public const string RecyclePurge = "recycle.purge";
 
-    public static bool IsMutation(string method) => method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge;
+    public static bool IsMutation(string method) =>
+        method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge or OrganizeMethods.Apply;
+}
+
+/// <summary>标签：查看和修改文件和文件夹的标签。改动只由后台服务写入。</summary>
+public static class TagMethods
+{
+    public const string Summary = "tags.summary";
+    public const string InFolder = "tags.inFolder";
+    public const string For = "tags.for";
+    public const string Items = "tags.items";
+    public const string Change = "tags.change";
+    public const string Rename = "tags.rename";
+    public const string Delete = "tags.delete";
+}
+
+/// <summary>指定目标整理与原位整理：预览、确认执行，以及托管库列表。</summary>
+public static class OrganizeMethods
+{
+    public const string Libraries = "organize.libraries";
+    public const string CreateLibrary = "organize.createLibrary";
+    public const string Preview = "organize.preview";
+    public const string Apply = "organize.apply";
+}
+
+/// <summary>界面会话状态（多标签页恢复）。</summary>
+public static class SessionMethods
+{
+    public const string TabsGet = "session.tabs.get";
+    public const string TabsSave = "session.tabs.save";
+}
+
+public sealed class TagRequest
+{
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
+    [JsonPropertyName("tag")] public string? Tag { get; set; }
+    [JsonPropertyName("from")] public string? From { get; set; }
+    [JsonPropertyName("to")] public string? To { get; set; }
+    [JsonPropertyName("add")] public List<string>? Add { get; set; }
+    [JsonPropertyName("remove")] public List<string>? Remove { get; set; }
+}
+
+public sealed class TagCountDto
+{
+    [JsonPropertyName("tag")] public string Tag { get; set; } = "";
+    [JsonPropertyName("count")] public int Count { get; set; }
+}
+
+public sealed class TagSummaryReply
+{
+    [JsonPropertyName("tags")] public List<TagCountDto> Tags { get; set; } = [];
+}
+
+public sealed class FolderTagsReply
+{
+    [JsonPropertyName("items")] public Dictionary<string, List<string>> Items { get; set; } = [];
+}
+
+public sealed class TaggedItemDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("folder")] public bool Folder { get; set; }
+    [JsonPropertyName("missing")] public bool Missing { get; set; }
+    [JsonPropertyName("tags")] public List<string> Tags { get; set; } = [];
+}
+
+public sealed class TagItemsReply
+{
+    [JsonPropertyName("items")] public List<TaggedItemDto> Items { get; set; } = [];
+}
+
+public sealed class LibraryDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("standard")] public string Standard { get; set; } = "";
+    [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
+    [JsonPropertyName("rules")] public int Rules { get; set; }
+}
+
+public sealed class LibrariesReply
+{
+    [JsonPropertyName("libraries")] public List<LibraryDto> Libraries { get; set; } = [];
+}
+
+public sealed class CreateLibraryRequest
+{
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("standard")] public string? Standard { get; set; }
+    [JsonPropertyName("template")] public string? Template { get; set; }
+}
+
+public sealed class OrganizePreviewRequest
+{
+    /// <summary>in_place（原位整理）、library（整理到已有托管库）或 folder（整理到任意文件夹）。</summary>
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "in_place";
+    [JsonPropertyName("folder")] public string? Folder { get; set; }
+    [JsonPropertyName("paths")] public List<string>? Paths { get; set; }
+    /// <summary>原位整理方式：type、date 或 type_date。</summary>
+    [JsonPropertyName("mode")] public string? Mode { get; set; }
+    [JsonPropertyName("extensions")] public string? Extensions { get; set; }
+    [JsonPropertyName("profileId")] public string? ProfileId { get; set; }
+    [JsonPropertyName("destination")] public string? Destination { get; set; }
+    [JsonPropertyName("standard")] public string? Standard { get; set; }
+    [JsonPropertyName("recursive")] public bool Recursive { get; set; }
+    [JsonPropertyName("preserveTree")] public bool PreserveTree { get; set; }
+}
+
+public sealed class OrganizeRowDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("relativeTarget")] public string RelativeTarget { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("reason")] public string? Reason { get; set; }
+    [JsonPropertyName("conflict")] public string? Conflict { get; set; }
+    [JsonPropertyName("signature")] public long[] Signature { get; set; } = [];
+}
+
+public sealed class SkippedDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+}
+
+public sealed class OrganizePreviewReply
+{
+    [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("rows")] public List<OrganizeRowDto> Rows { get; set; } = [];
+    [JsonPropertyName("skipped")] public List<SkippedDto> Skipped { get; set; } = [];
+}
+
+public sealed class OrganizeApplyRequest
+{
+    [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("rows")] public List<OrganizeRowDto> Rows { get; set; } = [];
+}
+
+public sealed class TabEntryDto
+{
+    [JsonPropertyName("folder")] public string? Folder { get; set; }
+    [JsonPropertyName("query")] public string? Query { get; set; }
+    [JsonPropertyName("tag")] public string? Tag { get; set; }
+}
+
+public sealed class TabStateDto
+{
+    [JsonPropertyName("active")] public int Active { get; set; }
+    [JsonPropertyName("tabs")] public List<TabEntryDto> Tabs { get; set; } = [];
+}
+
+/// <summary>收藏夹（侧栏里固定的文件夹）。改动只由后台服务写入。</summary>
+public static class PlaceMethods
+{
+    /// <summary>列出收藏夹，响应 <see cref="PlacesReply"/>。顺带按文件身份找回改名或移动过的文件夹。</summary>
+    public const string List = "places.list";
+    /// <summary>path，index 可省。</summary>
+    public const string Pin = "places.pin";
+    /// <summary>path。</summary>
+    public const string Unpin = "places.unpin";
+    /// <summary>path，index：调整顺序。</summary>
+    public const string Move = "places.move";
+    /// <summary>path，newPath：找不到的收藏重新指向另一个文件夹。</summary>
+    public const string Relocate = "places.relocate";
+}
+
+public sealed class PlaceRequest
+{
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("index")] public int? Index { get; set; }
+    [JsonPropertyName("newPath")] public string? NewPath { get; set; }
+}
+
+public sealed class PlaceDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("missing")] public bool Missing { get; set; }
+    [JsonPropertyName("moved")] public bool Moved { get; set; }
+}
+
+public sealed class PlacesReply
+{
+    [JsonPropertyName("items")] public List<PlaceDto> Items { get; set; } = [];
+    /// <summary>收藏夹保存过没有；没有时界面放入默认的常用位置。</summary>
+    [JsonPropertyName("initialized")] public bool Initialized { get; set; }
 }
 
 public sealed class OpRequest
@@ -217,6 +404,18 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(OpReply))]
 [JsonSerializable(typeof(List<OpHistoryEntry>))]
 [JsonSerializable(typeof(RecycleReply))]
+[JsonSerializable(typeof(PlaceRequest))]
+[JsonSerializable(typeof(PlacesReply))]
+[JsonSerializable(typeof(TagRequest))]
+[JsonSerializable(typeof(TagSummaryReply))]
+[JsonSerializable(typeof(FolderTagsReply))]
+[JsonSerializable(typeof(TagItemsReply))]
+[JsonSerializable(typeof(LibrariesReply))]
+[JsonSerializable(typeof(CreateLibraryRequest))]
+[JsonSerializable(typeof(OrganizePreviewRequest))]
+[JsonSerializable(typeof(OrganizePreviewReply))]
+[JsonSerializable(typeof(OrganizeApplyRequest))]
+[JsonSerializable(typeof(TabStateDto))]
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 public sealed partial class IpcJson : JsonSerializerContext
 {

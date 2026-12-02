@@ -26,8 +26,8 @@ namespace Guixu.App;
 /// </summary>
 public sealed partial class MainWindow : Window
 {
-    /// <summary>浏览历史里的一步：一个文件夹，或一次搜索。</summary>
-    private sealed record Location(string? Folder, string? Query);
+    /// <summary>浏览历史里的一步：一个文件夹、一次搜索，或按某个标签筛选。</summary>
+    private sealed record Location(string? Folder, string? Query, string? Tag = null);
 
     private readonly SpikeOptions _options;
     private readonly AgentLink _agent;
@@ -38,14 +38,13 @@ public sealed partial class MainWindow : Window
     private Location? _current;
     private Ui _ui = new(Tokens.Light);
     private ObservableCollection<Entry> _entries = [];
-    /// <summary>当前文件夹；显示搜索结果时为空。</summary>
+    /// <summary>当前文件夹；显示搜索结果或标签视图时为空。</summary>
     private string _folder = "";
     private string _searchNote = "";
     private FileSystemWatcher? _watcher;
     private string _sort = "name";
     private bool _descending;
     private bool _showHidden;
-    private List<Places.Place> _places = [];
     private List<Places.Drive> _drives = [];
     private int _previewVersion;
 
@@ -86,19 +85,18 @@ public sealed partial class MainWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        _places = Places.Common();
         _drives = await Task.Run(Places.Drives);
         ApplyTheme();
         if (FindChild<ScrollViewer>(FileList) is { } scroller)
             scroller.ViewChanged += (_, _) => PositionRenameBox();
-        var start = _options.Open
-            ?? _places.FirstOrDefault(place => place.Name == "下载")?.Path
-            ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        await NavigateAsync(_options.Search is { } query ? new Location(null, query) : new Location(start, null));
-        FileList.Focus(FocusState.Programmatic);
         var (ping, error) = await _agent.CallAsync(Methods.Ping, null, IpcJson.Default.PingReply);
         AgentText.Text = error ?? $"后台服务 {ping?.Version} 已连接";
+        await LoadFavoritesAsync();
+        await LoadLibrariesAsync();
+        await LoadTagSummaryAsync();
         await UpdateRecycleSizeAsync();
+        await OpenInitialTabsAsync();
+        FileList.Focus(FocusState.Programmatic);
         if (_options.SelfTest is { } report)
             await SelfTestAsync(report);
     }
@@ -108,6 +106,7 @@ public sealed partial class MainWindow : Window
     {
         _ui = new Ui(Tokens.For(Root.ActualTheme));
         FileKinds.Use(_ui);
+        BuildTabBar();
         BuildNavigation();
         BuildToolbar();
         BuildListHeader();
@@ -117,6 +116,10 @@ public sealed partial class MainWindow : Window
         FileList.ItemsSource = _entries;
         Reselect(selected.ToHashSet(StringComparer.OrdinalIgnoreCase));
         UpdatePreview();
+        if (OrganizeOpen)
+            RenderOrganizeDrawer(loading: false);
+        if (QuickPreviewOpen && _quickEntry is { } previewing)
+            _ = OpenQuickPreviewAsync(previewing);
         if (_page.Length > 0)
             _ = ShowPageAsync(_page);
     }
@@ -170,14 +173,20 @@ public sealed partial class MainWindow : Window
     private void AfterNavigate()
     {
         ClosePage();
+        SyncActiveTab();
+        BuildTabBar();
         UpdateNavigationButtons();
         BuildSidebar();
+        _ = SaveTabsAsync();
     }
 
     private async Task<bool> LoadAsync(Location target)
     {
         EndRename();
-        return target.Query is { } query ? await LoadSearchAsync(query) : await LoadFolderAsync(target.Folder!);
+        CloseQuickPreview();
+        return target.Tag is { } tag ? await LoadTagViewAsync(tag)
+            : target.Query is { } query ? await LoadSearchAsync(query)
+            : await LoadFolderAsync(target.Folder!);
     }
 
     private async Task<bool> LoadFolderAsync(string folder)
@@ -193,11 +202,13 @@ public sealed partial class MainWindow : Window
             return false;
         }
         _folder = folder;
+        _activeTag = "";
         SetEntries(rows);
         Watch(folder);
         SetCrumbs(folder);
         SearchBox.Text = "";
         Title = $"{DisplayName(folder)} - 归序";
+        await LoadFolderTagsAsync(folder);
         return true;
     }
 
@@ -212,6 +223,7 @@ public sealed partial class MainWindow : Window
             return false;
         }
         _folder = "";
+        _activeTag = "";
         _watcher?.Dispose();
         _watcher = null;
         _searchNote = $"搜索“{query}”：共 {reply.Total:N0} 个结果"
@@ -271,7 +283,9 @@ public sealed partial class MainWindow : Window
 
     private void AfterEntriesChanged()
     {
-        EmptyText.Text = _folder.Length == 0 ? "没有找到。全局搜索只覆盖已加入索引的文件夹。" : "这个文件夹是空的。";
+        EmptyText.Text = _activeTag.Length > 0 ? $"还没有带标签 #{_activeTag} 的项目。"
+            : _folder.Length == 0 ? "没有找到。全局搜索只覆盖已加入索引的文件夹。"
+            : "这个文件夹是空的。";
         EmptyText.Visibility = _entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateStatus();
         UpdatePreview();
@@ -317,7 +331,9 @@ public sealed partial class MainWindow : Window
         _refreshTimer.Stop();
         if (_folder.Length == 0)
         {
-            if (_current?.Query is { } query)
+            if (_current?.Tag is { } tag)
+                await LoadTagViewAsync(tag);
+            else if (_current?.Query is { } query)
                 await LoadSearchAsync(query);
             return;
         }
@@ -337,6 +353,13 @@ public sealed partial class MainWindow : Window
         if (folder != _folder)
             return;
         Merge(fresh);
+        await LoadFolderTagsAsync(folder);
+        var key = TreeKey(folder);
+        if (_expandedTree.Contains(key))
+        {
+            _treeChildren[key] = await Task.Run(() => ReadSubfolders(folder));
+            BuildSidebar();
+        }
     }
 
     private void Merge(List<Entry> fresh)
@@ -586,11 +609,42 @@ public sealed partial class MainWindow : Window
 
     private bool EditingText => FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox;
 
-    /// <summary>窗口级快捷键。焦点在输入框里时不抢输入框自己的按键。</summary>
+    /// <summary>窗口级快捷键。快速预览和整理面板打开时优先拦截；焦点在输入框里时不抢输入框自己的按键。</summary>
     private async void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
         var ctrl = Down(VirtualKey.Control);
         var alt = e.KeyStatus.IsMenuKeyDown;
+        if (QuickPreviewOpen)
+        {
+            if (e.Key is VirtualKey.Space or VirtualKey.Escape)
+            {
+                e.Handled = true;
+                CloseQuickPreview();
+            }
+            else if (e.Key == VirtualKey.Enter && _quickEntry is { } opening)
+            {
+                e.Handled = true;
+                CloseQuickPreview();
+                await OpenEntryAsync(opening);
+            }
+            else if ((e.Key == VirtualKey.Left && (!QuickPreviewScrollable || alt)) || (e.Key == VirtualKey.Up && !QuickPreviewScrollable))
+            {
+                e.Handled = true;
+                await StepQuickPreviewAsync(-1);
+            }
+            else if ((e.Key == VirtualKey.Right && (!QuickPreviewScrollable || alt)) || (e.Key == VirtualKey.Down && !QuickPreviewScrollable))
+            {
+                e.Handled = true;
+                await StepQuickPreviewAsync(1);
+            }
+            return;
+        }
+        if (OrganizeOpen && e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            CloseOrganize();
+            return;
+        }
         if (ctrl && e.Key is VirtualKey.F or VirtualKey.E)
         {
             e.Handled = true;
@@ -608,6 +662,9 @@ public sealed partial class MainWindow : Window
             return;
         Func<Task>? action = (e.Key, ctrl, alt) switch
         {
+            (VirtualKey.T, true, false) => () => NewTabAsync(),
+            (VirtualKey.W, true, false) => () => CloseTabAsync(_activeTab),
+            (VirtualKey.Tab, true, false) => () => StepTabAsync(Down(VirtualKey.Shift) ? -1 : 1),
             (VirtualKey.Left, false, true) => GoBackAsync,
             (VirtualKey.Right, false, true) => GoForwardAsync,
             (VirtualKey.Up, false, true) => GoUpAsync,
@@ -622,12 +679,13 @@ public sealed partial class MainWindow : Window
         await action();
     }
 
-    /// <summary>列表里的按键：打开、删除、重命名、剪贴板、返回上一级。</summary>
+    /// <summary>列表里的按键：打开、空格快速预览、删除、重命名、剪贴板、返回上一级。</summary>
     private async void OnListKeyDown(object sender, KeyRoutedEventArgs e)
     {
         var ctrl = Down(VirtualKey.Control);
         Func<Task>? action = (e.Key, ctrl) switch
         {
+            (VirtualKey.Space, false) => ToggleQuickPreviewAsync,
             (VirtualKey.Enter, false) => OpenSelectionAsync,
             (VirtualKey.Delete, _) => Down(VirtualKey.Shift) ? new Func<Task>(PurgeSelectionAsync) : DeleteSelectionAsync,
             (VirtualKey.F2, false) => () => BeginRenameAsync(),
@@ -698,14 +756,20 @@ public sealed partial class MainWindow : Window
             var entry = selected[0];
             var icon = _ui.KindIcon(entry.Kind, 56);
             var visual = new Border { Height = 190, Background = Ui.Brush(p.SurfaceSunken), CornerRadius = RadiusMedium, Child = icon };
+            ToolTipService.SetToolTip(visual, "点击或按空格键快速预览");
+            visual.Tapped += async (_, _) => await OpenQuickPreviewAsync(entry);
             var properties = Ui.V(Space2, Property("类型", Places.TypeName(entry.Name, entry.IsFolder)));
             if (!entry.IsFolder)
                 properties.Children.Add(Property("大小", entry.Size < 1024 ? Format.Size(entry.Size) : $"{Format.Size(entry.Size)}（{entry.Size:N0} 字节）"));
             properties.Children.Add(Property("修改时间", entry.ModifiedText));
             properties.Children.Add(Property("位置", Path.GetDirectoryName(entry.Path) ?? entry.Path));
+            var organize = _ui.Primary("整理到…", Glyph.Wand);
+            organize.Click += async (_, _) => await OpenOrganizeToTargetAsync([entry.Path]);
             var open = _ui.Secondary("打开", Glyph.Open);
             open.Click += async (_, _) => await OpenEntryAsync(entry);
-            content = Ui.V(Space4, visual, _ui.Text(entry.Name, FontSubtitle, bold: true, wrap: true), _ui.Divider(), properties, _ui.Divider(), open);
+            var actions = Ui.V(Space2, organize, open);
+            var titleBlock = Ui.V(2, _ui.Text(entry.Name, FontSubtitle, bold: true, wrap: true), _ui.Caption("按空格键快速预览"));
+            content = Ui.V(Space3, visual, titleBlock, BuildPreviewTags(entry), _ui.Divider(), properties, _ui.Divider(), actions);
             if (entry.Kind is "image" or "video" || entry.Name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
                 _ = LoadThumbnailAsync(entry, visual, version);
         }
@@ -713,8 +777,14 @@ public sealed partial class MainWindow : Window
         {
             var files = selected.Count(entry => !entry.IsFolder);
             var bytes = selected.Where(entry => !entry.IsFolder).Sum(entry => entry.Size);
-            content = Ui.V(Space2, _ui.Text($"已选 {selected.Count} 个项目", FontSubtitle, bold: true),
-                _ui.Caption($"{selected.Count - files} 个文件夹，{files} 个文件" + (bytes > 0 ? $"，共 {Format.Size(bytes)}" : "")));
+            var paths = selected.Select(entry => entry.Path).ToList();
+            var organize = _ui.Primary("整理到…", Glyph.Wand);
+            organize.Click += async (_, _) => await OpenOrganizeToTargetAsync(paths);
+            var tag = _ui.Secondary("编辑标签…", Glyph.Tag);
+            tag.Click += async (_, _) => await EditTagsDialogAsync(paths);
+            content = Ui.V(Space3, _ui.Text($"已选 {selected.Count} 个项目", FontSubtitle, bold: true),
+                _ui.Caption($"{selected.Count - files} 个文件夹，{files} 个文件" + (bytes > 0 ? $"，共 {Format.Size(bytes)}" : "")),
+                _ui.Divider(), Ui.V(Space2, organize, tag));
         }
         else if (_folder.Length > 0)
         {
@@ -724,7 +794,8 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            content = Ui.V(Space2, _ui.Text("搜索结果", FontSubtitle, bold: true), _ui.Caption(_searchNote, p.TextSecondary));
+            content = Ui.V(Space2, _ui.Text(_activeTag.Length > 0 ? $"标签 #{_activeTag}" : "搜索结果", FontSubtitle, bold: true),
+                _ui.Caption(_searchNote, p.TextSecondary));
         }
         PreviewSlot.Content = content;
     }

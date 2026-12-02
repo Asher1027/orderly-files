@@ -174,20 +174,41 @@ using (instance)
     var organizer = new Organizer(Path.Combine(dataDirectory, "history"));
     // 启动时先核对上次中断的操作，再开始接受请求。
     var recovered = organizer.Recover().Count;
-    // 文件操作：新建、重命名、移动、复制、删除到回收区及其撤销。同样先核对中断的操作。
+    // 标签：支持任意文件夹里的文件和文件夹；第一次启动时把 1.4.0 托管库索引里的标签并进来。
     var recycleOverride = Option("--recycle");
-    var operations = new OperationEngine(dataDirectory, recycleLocator: recycleOverride is null ? null : _ => recycleOverride);
+    var catalog = new Catalog(Path.Combine(dataDirectory, "catalog.sqlite3"));
+    var tags = new FileTags(Path.Combine(dataDirectory, "tags.sqlite3"),
+        recycleOverride is null ? null : candidate => Paths.IsRelativeTo(candidate, recycleOverride));
+    tags.ImportCatalog(catalog);
+    // 文件操作：新建、重命名、移动、复制、整理、删除到回收区及其撤销。同样先核对中断的操作。
+    var operations = new OperationEngine(dataDirectory, recycleLocator: recycleOverride is null ? null : _ => recycleOverride,
+        systemBin: new WindowsRecycleBin(), tags: tags);
     recovered += operations.Recover().Count;
     // 全局搜索：装载上次的索引并开始监听变更。不在启动时重新扫描磁盘。
-    var catalog = new Catalog(Path.Combine(dataDirectory, "catalog.sqlite3"));
-    using var indexHost = new IndexHost(Path.Combine(dataDirectory, "search.sqlite3"), catalog: catalog);
+    using var indexHost = new IndexHost(Path.Combine(dataDirectory, "search.sqlite3"), catalog: catalog, tags: tags);
     indexHost.Start();
-    var server = new AgentServer(organizer, pipeName, version, recovered, indexHost, operations);
+    var favorites = new Favorites(Path.Combine(dataDirectory, "favorites.json"));
+    var registry = new Registry(Path.Combine(dataDirectory, "managed.json"));
+    var tabSession = new TabSession(Path.Combine(dataDirectory, "tabs.json"));
+    var server = new AgentServer(organizer, pipeName, version, recovered, indexHost, operations, favorites, tags, registry, tabSession);
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         server.Stop();
     };
+    // 回收区到期转出：启动 1 分钟后做一次，之后每小时一次；和界面发来的操作排队，不同时进行。
+    using var expiry = new Timer(_ =>
+    {
+        try
+        {
+            if (server.Exclusive(() => operations.ExpireRecycled(DateTimeOffset.UtcNow, RecycleArea.DefaultKeep)) is { } record)
+                Console.WriteLine(OpSummary.Describe(record));
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+            Console.Error.WriteLine("回收区到期转出没有完成：" + Errors.Text(exception));
+        }
+    }, null, TimeSpan.FromMinutes(1), TimeSpan.FromHours(1));
     Console.WriteLine($"归序后台服务 {version} 已启动：管道 {pipeName}，数据目录 {dataDirectory}，核对中断任务 {recovered} 个，索引 {indexHost.Index.Count:N0} 条。");
     FloatingBall? ball = null;
     if (args.Contains("--ball"))

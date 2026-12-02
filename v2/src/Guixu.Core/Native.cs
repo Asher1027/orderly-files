@@ -55,6 +55,43 @@ internal static partial class Native
     [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
     internal static unsafe partial uint GetFinalPathNameByHandle(SafeFileHandle handle, char* buffer, uint length, uint flags);
 
+    /// <summary>FILE_ID_DESCRIPTOR，用 128 位的扩展文件编号（ExtendedFileIdType = 2）。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileIdDescriptor
+    {
+        public uint Size;
+        public int Type;
+        public ulong IdLow;
+        public ulong IdHigh;
+    }
+
+    /// <summary>按文件编号打开同一个卷上的文件或文件夹：改名和同盘移动之后仍然找得到。</summary>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    internal static partial SafeFileHandle OpenFileById(SafeFileHandle volumeHint, in FileIdDescriptor id, uint access, uint share, nint security, uint flags);
+
+    /// <summary>句柄对应的完整路径，去掉 \\?\ 前缀。</summary>
+    internal static unsafe string FinalPath(SafeFileHandle handle, string label)
+    {
+        var buffer = new char[1024];
+        while (true)
+        {
+            uint length;
+            fixed (char* pointer = buffer)
+                length = GetFinalPathNameByHandle(handle, pointer, (uint)buffer.Length, 0);
+            if (length == 0)
+                throw Error(Marshal.GetLastPInvokeError(), label);
+            if (length >= buffer.Length)
+            {
+                buffer = new char[length + 1];
+                continue;
+            }
+            var result = new string(buffer, 0, (int)length);
+            if (result.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
+                return @"\\" + result[8..];
+            return result.StartsWith(@"\\?\", StringComparison.Ordinal) ? result[4..] : result;
+        }
+    }
+
     /// <summary>超过传统长度上限的本地路径加上 \\?\ 前缀。</summary>
     internal static string LongPath(string path) =>
         path.Length >= 240 && !path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\" + path : path;

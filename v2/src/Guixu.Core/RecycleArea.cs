@@ -33,6 +33,9 @@ public sealed class RecycleArea
 {
     public const string FolderName = ".guixu-recycle";
 
+    /// <summary>默认保留期：到期后转入 Windows 回收站，不直接抹除。</summary>
+    public static readonly TimeSpan DefaultKeep = TimeSpan.FromDays(30);
+
     private readonly Func<string, string> _locate;
 
     public string DatabasePath { get; }
@@ -76,7 +79,7 @@ public sealed class RecycleArea
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            throw new GuixuException($"这个位置不能使用回收区（{Path.GetPathRoot(folder)}）：{Errors.Text(exception)}。可以改用彻底删除。");
+            throw new GuixuException($"这个位置不能使用回收区（{Path.GetPathRoot(folder)}）：{Errors.Text(exception).TrimEnd('。')}。可以改用彻底删除。");
         }
     }
 

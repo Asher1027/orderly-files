@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Guixu.App.Design;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 
 namespace Guixu.App.Explorer;
@@ -22,6 +23,7 @@ public sealed class Entry(string path, string name, bool isFolder, long size, Da
     public Brush KindTint => FileKinds.Background(Kind);
 
     private bool _cut;
+    private IReadOnlyList<string> _tags = [];
 
     /// <summary>剪切后还没粘贴：和资源管理器一样淡显。</summary>
     public bool IsCut
@@ -37,6 +39,29 @@ public sealed class Entry(string path, string name, bool isFolder, long size, Da
     }
 
     public double RowOpacity => _cut ? 0.5 : 1;
+
+    /// <summary>这一项的标签；最多在行内显示前两个，其余折叠成 +N，避免虚拟滚动时创建过多控件。</summary>
+    public IReadOnlyList<string> Tags => _tags;
+
+    public string TagSummary => _tags.Count switch
+    {
+        0 => "",
+        1 => _tags[0],
+        2 => $"{_tags[0]} · {_tags[1]}",
+        _ => $"{_tags[0]} · {_tags[1]} +{_tags.Count - 2}",
+    };
+
+    public Visibility TagVisibility => _tags.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    public void SetTags(IReadOnlyList<string>? tags)
+    {
+        var next = tags is { Count: > 0 } ? tags : [];
+        if (_tags.SequenceEqual(next, StringComparer.Ordinal))
+            return;
+        _tags = next;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(TagSummary)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(TagVisibility)));
+    }
 
     /// <summary>内容相同（同一路径、同样的大小和时间）时，刷新列表不必替换这一行。</summary>
     public bool SameAs(Entry other) =>

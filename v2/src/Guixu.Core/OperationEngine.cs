@@ -14,12 +14,31 @@ public static class OpKind
     public const string Restore = "restore";
     /// <summary>彻底删除，不能撤销。</summary>
     public const string Purge = "purge";
+    /// <summary>按预览整理（原位整理或整理到指定目标库），整批可撤销。</summary>
+    public const string Organize = "organize";
+    /// <summary>回收区里到期的项目转入 Windows 回收站（整条记录的类型）。</summary>
+    public const string Expire = "expire";
+    /// <summary>单项：放进 Windows 回收站。归序回收区在那个位置不能用时的删除，以及到期转出。在归序里不能撤销，要到 Windows 回收站还原。</summary>
+    public const string SystemBin = "system_bin";
 
     public static string Label(string? kind) => kind switch
     {
         Move => "移动", Copy => "复制", Rename => "重命名", NewFolder => "新建文件夹", NewFile => "新建文件",
-        Delete => "删除", Restore => "恢复", Purge => "彻底删除", _ => "整理",
+        Delete => "删除", Restore => "恢复", Purge => "彻底删除", Organize => "整理", Expire => "到期转出", SystemBin => "移入 Windows 回收站", _ => "整理",
     };
+}
+
+/// <summary>
+/// Windows 回收站。核心库只定义接口，实现调用外壳，放在后台服务里。
+/// 放进 Windows 回收站之前必须先问 <see cref="Refusal"/>：有的磁盘没有回收站、设成了“直接删除”，或者文件超过回收站容量，
+/// 这时系统会悄悄改成彻底删除，归序不允许这样。
+/// </summary>
+public interface ISystemRecycleBin
+{
+    /// <summary>不能放进 Windows 回收站的原因；可以时返回 null。</summary>
+    string? Refusal(string path, long size);
+
+    void Send(string path);
 }
 
 public static class OpStatus
@@ -49,6 +68,8 @@ public sealed class OperationEngine
 
     private readonly FileOps _ops;
     private readonly string _lockPath;
+    private readonly ISystemRecycleBin? _systemBin;
+    private readonly FileTags? _tags;
 
     public HistoryStore Store { get; }
     public RecycleArea Recycle { get; }
@@ -57,8 +78,12 @@ public sealed class OperationEngine
 
     /// <param name="dataDirectory">数据目录：操作日志、回收区清单和模板都在这里。</param>
     /// <param name="recycleLocator">回收区位置；不给时用每个磁盘根目录（测试时换成临时目录）。</param>
-    public OperationEngine(string dataDirectory, FileOps? ops = null, Func<string, string>? recycleLocator = null)
+    /// <param name="systemBin">Windows 回收站；不给时不做到期转出，归序回收区不能用的位置也不退而用它。</param>
+    /// <param name="tags">标签库；给出后移动、改名、整理、删除到回收区和恢复时自动带着标签走。</param>
+    public OperationEngine(string dataDirectory, FileOps? ops = null, Func<string, string>? recycleLocator = null, ISystemRecycleBin? systemBin = null, FileTags? tags = null)
     {
+        _systemBin = systemBin;
+        _tags = tags;
         var journal = Path.Combine(dataDirectory, "operations");
         Store = new HistoryStore(journal);
         Recycle = new RecycleArea(Path.Combine(dataDirectory, "recycle.sqlite3"), recycleLocator);
@@ -136,6 +161,67 @@ public sealed class OperationEngine
     public TaskRecord Copy(IEnumerable<string> paths, string destination, Collision collision = Collision.KeepBoth,
         Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null) =>
         Transfer(OpKind.Copy, paths, destination, collision, progress, control, phase);
+
+    /// <summary>
+    /// 执行一份确认过的整理预览（原位整理或整理到目标库）。走同一套操作日志和撤销通道，
+    /// 预览之后源文件有变动则跳过该项，目标位置出现同名文件时不覆盖而是自动编号。
+    /// </summary>
+    public TaskRecord Organize(OrganizePlan plan, Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null)
+    {
+        var root = Path.GetFullPath(plan.Root);
+        var reserved = new HashSet<string>();
+        var items = new List<TaskItem>();
+        foreach (var row in plan.Rows)
+        {
+            var source = Path.GetFullPath(row.Source);
+            var target = Path.GetFullPath(row.Target);
+            var item = Item(OpKind.Move, source, target, folder: false, signature: row.Signature);
+            item.Size = row.Size;
+            item.SourceRoot = row.SourceRoot;
+            item.Reason = row.Reason;
+            item.Conflict = row.Conflict;
+            item.CatalogId = row.CatalogId;
+            items.Add(item);
+            if (!Files.Exists(source) || Directory.Exists(source))
+            {
+                Skip(item, "文件已不存在或不再是普通文件。");
+                continue;
+            }
+            if (Files.IsLink(source))
+            {
+                Skip(item, "链接未处理。");
+                continue;
+            }
+            Paths.Validate(root, target);
+            if (Paths.Same(source, target))
+            {
+                Skip(item, "已经在目标位置。");
+                continue;
+            }
+            var folder = Path.GetDirectoryName(target)!;
+            var name = Path.GetFileName(target);
+            if (Files.Exists(target) || reserved.Contains(target.ToLowerInvariant()))
+            {
+                item.Target = Files.FreeTarget(folder, name, reserved, out _);
+                item.Conflict = "重名，已编号";
+            }
+            else
+            {
+                reserved.Add(target.ToLowerInvariant());
+            }
+            if (item.Signature.Length != 4)
+                item.Signature = Files.Signature(source);
+        }
+        return Run(OpKind.Organize, root, items, (record, index, item) =>
+        {
+            if (!Files.SameSignature(Files.Signature(item.Source), item.Signature))
+                throw new GuixuException("文件在预览之后发生了变化，未处理。");
+            Directory.CreateDirectory(Path.GetDirectoryName(item.Target)!);
+            if (Files.Exists(item.Target))
+                throw Errors.Exists(item.Target);
+            MoveEntry(record, index, item.Source, item.Target, phase);
+        }, progress, control);
+    }
 
     /// <summary>删除到回收区：移进同盘的回收区文件夹，按原位置记录，可以撤销或在回收区里找回。</summary>
     public TaskRecord Delete(IEnumerable<string> paths, Action<int, int, string>? progress = null, TaskControl? control = null)
@@ -229,6 +315,40 @@ public sealed class OperationEngine
         });
     }
 
+    /// <summary>
+    /// 回收区里超过保留期的项目转入 Windows 回收站，不直接抹除。Windows 回收站收不了的（例如移动磁盘、超过容量）
+    /// 留在归序回收区，下次再试；内容已经不在的条目从清单里去掉。没有可转出的项目时返回 null，不留记录。
+    /// </summary>
+    public TaskRecord? ExpireRecycled(DateTimeOffset now, TimeSpan keep)
+    {
+        if (_systemBin is null)
+            return null;
+        var items = new List<TaskItem>();
+        foreach (var entry in Recycle.Expired(now, keep))
+        {
+            if (!Files.Exists(entry.StoredPath))
+            {
+                Recycle.Remove(entry.Id);
+                continue;
+            }
+            if (_systemBin.Refusal(entry.StoredPath, entry.Size) is not null)
+                continue;
+            var item = Item(OpKind.SystemBin, entry.StoredPath, "", entry.Folder);
+            item.RecycleId = entry.Id;
+            items.Add(item);
+        }
+        if (items.Count == 0)
+            return null;
+        return Run(OpKind.Expire, "", items, (_, _, item) =>
+        {
+            _systemBin.Send(item.Source);
+            if (Files.Exists(item.Source))
+                throw new GuixuException("Windows 回收站没有收下，已保留在归序回收区。");
+            Recycle.Remove(item.RecycleId!);
+            ForgetTags(item.Source);
+        });
+    }
+
     // ── 撤销 ─────────────────────────────────────────────────
 
     /// <summary>撤销最近一条还能撤销的操作（Ctrl+Z）。</summary>
@@ -239,9 +359,9 @@ public sealed class OperationEngine
         return Undo(record);
     }
 
-    /// <summary>只看记录本身：不是彻底删除，并且还有已完成、没撤销过的项。</summary>
+    /// <summary>只看记录本身：不是彻底删除或到期转出，并且还有已完成、没撤销过、在归序里能撤销的项。</summary>
     public static bool Undoable(TaskRecord record) =>
-        record.Kind != OpKind.Purge && record.Items.Any(item => item.Status == OpStatus.Done);
+        record.Kind is not (OpKind.Purge or OpKind.Expire) && record.Items.Any(item => item.Status == OpStatus.Done && item.Op != OpKind.SystemBin);
 
     /// <summary>
     /// 在 <see cref="Undoable"/> 之外再看现状：操作的结果还在不在。删除记录看回收区里的条目（可能已经恢复或清掉），
@@ -252,7 +372,7 @@ public sealed class OperationEngine
     {
         if (!Undoable(record))
             return false;
-        var done = record.Items.Where(item => item.Status == OpStatus.Done).Take(20);
+        var done = record.Items.Where(item => item.Status == OpStatus.Done && item.Op != OpKind.SystemBin).Take(20);
         return record.Kind == OpKind.Delete
             ? done.Any(item => item.RecycleId is { } id && Recycle.Get(id) is not null)
             : done.Any(item => item.Target.Length == 0 || Files.Exists(item.Target));
@@ -266,6 +386,8 @@ public sealed class OperationEngine
     {
         if (record.Kind == OpKind.Purge)
             return new UndoResult(0, ["彻底删除无法撤销。"]);
+        if (record.Kind == OpKind.Expire)
+            return new UndoResult(0, ["到期转出的项目在 Windows 回收站里，请从那里还原。"]);
         using var guard = new ProcessLock(_lockPath);
         var restored = 0;
         var errors = new List<string>();
@@ -347,6 +469,8 @@ public sealed class OperationEngine
                 // 放回原来的回收区条目：当初那次删除又可以撤销了，Ctrl+Z 一步步退回去的结果和直觉一致。
                 item.RecycleId = RecycleEntryFor(record, index, item.Target, item.RecycleId).Id;
                 break;
+            case OpKind.SystemBin:
+                throw new GuixuException("已在 Windows 回收站里，请从那里还原。");
             default:
                 throw new GuixuException("这一项不能撤销。");
         }
@@ -461,7 +585,7 @@ public sealed class OperationEngine
                 else
                     Fail(item, Text("没有建成。"));
                 break;
-            case OpKind.Purge:
+            case OpKind.Purge or OpKind.SystemBin:
                 if (!Files.Exists(item.Source))
                 {
                     if (item.RecycleId is not null)
@@ -470,7 +594,7 @@ public sealed class OperationEngine
                 }
                 else
                 {
-                    Fail(item, Text("没有删除。"));
+                    Fail(item, Text(item.Op == OpKind.SystemBin ? "没有放进 Windows 回收站，原处保留。" : "没有删除。"));
                 }
                 break;
             case OpKind.Copy:
@@ -627,6 +751,12 @@ public sealed class OperationEngine
     /// </summary>
     private void MoveEntry(TaskRecord record, int index, string source, string target, PhaseCallback? phase)
     {
+        MoveEntryCore(record, index, source, target, phase);
+        FollowTags(source, target);
+    }
+
+    private void MoveEntryCore(TaskRecord record, int index, string source, string target, PhaseCallback? phase)
+    {
         var context = Context(record, index, phase);
         if (Files.IsLink(source))
         {
@@ -727,7 +857,25 @@ public sealed class OperationEngine
 
     private void MoveToRecycle(TaskRecord record, int index, TaskItem item)
     {
-        var (slot, id) = Recycle.NewSlot(item.Source);
+        string slot, id;
+        try
+        {
+            (slot, id) = Recycle.NewSlot(item.Source);
+        }
+        catch (GuixuException unusable) when (_systemBin is not null)
+        {
+            // 这个位置建不了归序回收区（例如磁盘根目录不允许写入）：退而放进 Windows 回收站，仍能在那里还原。
+            // Windows 回收站也收不了时不删，说明原因，由用户决定是否彻底删除。
+            if (_systemBin.Refusal(item.Source, RecycleArea.SizeOf(item.Source)) is { } refusal)
+                throw new GuixuException($"{unusable.Message.TrimEnd('。')}；Windows 回收站也不能用：{refusal}");
+            item.Op = OpKind.SystemBin;
+            Store.Save(record, index);
+            _systemBin.Send(item.Source);
+            if (Files.Exists(item.Source))
+                throw new GuixuException("Windows 回收站没有收下，原处保留。");
+            ForgetTags(item.Source);
+            return;
+        }
         item.RecycleId = id;
         item.Target = Path.Combine(slot, Path.GetFileName(item.Source));
         // 先登记条目再移动：中断后核对时按磁盘现状决定留下还是去掉这个条目。
@@ -780,6 +928,33 @@ public sealed class OperationEngine
             Directory.Delete(path);
         else
             _ops.Delete(path);
+        ForgetTags(path);
+    }
+
+    private void FollowTags(string source, string target)
+    {
+        if (_tags is null)
+            return;
+        try
+        {
+            _tags.Follow([(source, target)]);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+        }
+    }
+
+    private void ForgetTags(string path)
+    {
+        if (_tags is null)
+            return;
+        try
+        {
+            _tags.Forget(path);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+        }
     }
 
     /// <summary>只清理这一项自己留下的临时文件或文件夹，同目录下别的 .part 不动。</summary>

@@ -190,12 +190,114 @@ public sealed partial class MainWindow
         {
             SelectPaths([Path.Combine(root, "大文件.bin")]);
             var text = string.Join("\n", Texts(PreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
-            return Task.FromResult(text.Contains("大文件.bin") && text.Contains("4.9 KB") ? null : $"预览：{text}");
+            return Task.FromResult(text.Contains("大文件.bin") && text.Contains("4.9 KB") && text.Contains("按空格键快速预览") ? null : $"预览：{text}");
         });
 
-        // 截图：主窗口和时间线各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。
+        await Step("收藏夹：固定、调整顺序、取消固定", async () =>
+        {
+            var project = Path.Combine(root, "项目资料");
+            var before = _favorites.Count;
+            await PinFavoriteAsync(project);
+            if (!IsFavorite(project) || _favorites.Count != before + 1)
+                return $"固定后数量 {_favorites.Count}";
+            await MoveFavoriteAsync(project, 0);
+            if (!Same(_favorites[0].Path, project))
+                return "调整到第一位没有生效";
+            await UnpinFavoriteAsync(project);
+            return !IsFavorite(project) && _favorites.Count == before ? null : "取消固定没有生效";
+        });
+
+        await Step("文件夹树：懒加载展开与折叠", async () =>
+        {
+            await ToggleTreeNodeAsync(root);
+            var key = TreeKey(root);
+            if (!_expandedTree.Contains(key) || !_treeChildren.TryGetValue(key, out var children) || !children.Any(dir => DisplayName(dir) == "子文件夹"))
+                return "展开文件夹树后没有列出子文件夹";
+            await ToggleTreeNodeAsync(root);
+            return !_expandedTree.Contains(key) ? null : "折叠文件夹树失败";
+        });
+
+        await Step("标签：打标签、行内显示、按标签筛选、回收区恢复后仍在", async () =>
+        {
+            var note = Path.Combine(root, "说明.txt");
+            await ChangeTagsAsync([note], ["重要", "阶段1"], []);
+            if (Find("说明.txt")?.TagSummary is not { Length: > 0 } badge || !badge.Contains("重要"))
+                return $"列表行标签：{Find("说明.txt")?.TagSummary}";
+            await NavigateAsync(new Location(null, null, "重要"));
+            if (_entries.Count != 1 || _entries[0].Name != "说明.txt")
+                return $"按标签筛选结果：{string.Join("、", _entries.Select(e => e.Name))}";
+            await GoBackAsync();
+            // 删除到回收区再撤销：标签自动跟着回来。
+            SelectPaths([note]);
+            await DeleteSelectionAsync();
+            await UndoAsync();
+            return Find("说明.txt")?.Tags.Contains("重要") == true ? null : "撤销删除后标签丢失";
+        });
+
+        await Step("空格键快速预览：Markdown、CSV、文件夹与关闭", async () =>
+        {
+            var md = Path.Combine(root, "笔记.md");
+            var csv = Path.Combine(root, "清单.csv");
+            File.WriteAllText(md, "# 阶段 1 预览\n\n- 支持排版\n- 只读不锁文件\n");
+            File.WriteAllText(csv, "名称,数量\n合同,3\n发票,5\n");
+            await RefreshAsync();
+            SelectPaths([md]);
+            await ToggleQuickPreviewAsync();
+            await NextFrame();
+            var mdText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!QuickPreviewOpen || !mdText.Contains("阶段 1 预览"))
+                return $"Markdown 预览内容异常：{mdText}";
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".quickpreview.png"));
+            await OpenQuickPreviewAsync(Find("清单.csv")!);
+            var csvText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!csvText.Contains("合同") || !csvText.Contains("发票"))
+                return $"CSV 预览内容异常：{csvText}";
+            await OpenQuickPreviewAsync(Find("子文件夹")!);
+            var folderText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            CloseQuickPreview();
+            return !QuickPreviewOpen && folderText.Contains("最近修改的文件") ? null : $"文件夹预览：{folderText}";
+        });
+
+        await Step("原位整理预览、排除一项、执行并撤销", async () =>
+        {
+            await OpenOrganizeInPlaceAsync(root);
+            await NextFrame();
+            if (!OrganizeOpen || _orgPreview is null || _orgPreview.Rows.Count < 2)
+                return $"预览项数不足：{_orgPreview?.Rows.Count ?? 0}";
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".organize.png"));
+            // 排除第一项，只整理其余文件。
+            var excluded = _orgPreview.Rows[0].Source;
+            var kept = _orgPreview.Rows[1].Source;
+            _orgExcluded.Add(0);
+            var reply = await ApplyOrganizeAsync();
+            if (reply is null || !reply.Undoable)
+                return $"整理返回异常：{reply?.Message}";
+            if (!File.Exists(excluded) || File.Exists(kept))
+                return "排除项被移动，或勾选的项没有移动";
+            await UndoAsync(reply.TaskId);
+            return File.Exists(kept) && !OrganizeOpen ? null : "撤销整理后文件没有回到原处";
+        });
+
+        await Step("多标签页：新建、切换、持久化与关闭", async () =>
+        {
+            var sub = Path.Combine(root, "子文件夹");
+            await NewTabAsync(new Location(sub, null));
+            if (_tabs.Count != 2 || !Same(_folder, sub))
+                return $"新建标签页后状态异常：{_tabs.Count} / {_folder}";
+            await SwitchTabAsync(0);
+            if (!Same(_folder, root))
+                return $"切回第一个标签页失败：{_folder}";
+            var (savedTabs, _) = await _agent.CallAsync(Guixu.Ipc.SessionMethods.TabsGet, null, Guixu.Ipc.IpcJson.Default.TabStateDto);
+            if (savedTabs is null || savedTabs.Tabs.Count != 2)
+                return $"标签页未保存：{savedTabs?.Tabs.Count}";
+            await CloseTabAsync(1);
+            return _tabs.Count == 1 && Same(_folder, root) ? null : $"关闭标签页后数量 {_tabs.Count}";
+        });
+
+        // 截图：主窗口、时间线和回收区各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。
         await Step("截图", async () =>
         {
+            SelectPaths([Path.Combine(root, "说明.txt")]);
             ShowToast("已把“说明.txt”移入回收区", "example");
             await NextFrame();
             await Task.Delay(300);
