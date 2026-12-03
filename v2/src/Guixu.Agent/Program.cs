@@ -190,7 +190,37 @@ using (instance)
     var favorites = new Favorites(Path.Combine(dataDirectory, "favorites.json"));
     var registry = new Registry(Path.Combine(dataDirectory, "managed.json"));
     var tabSession = new TabSession(Path.Combine(dataDirectory, "tabs.json"));
-    var server = new AgentServer(organizer, pipeName, version, recovered, indexHost, operations, favorites, tags, registry, tabSession);
+    var pipeSuffix = Option("--pipe");
+    var settle = double.TryParse(Option("--settle"), System.Globalization.CultureInfo.InvariantCulture, out var givenSettle) ? givenSettle : 4.0;
+    AgentServer? server = null;
+    using var automation = new AutomationEngine(
+        dataDirectory,
+        operations,
+        registry,
+        exclusive: work => server is null ? work() : server.Exclusive(work),
+        settleSeconds: settle);
+    server = new AgentServer(
+        organizer,
+        pipeName,
+        version,
+        recovered,
+        indexHost,
+        operations,
+        favorites,
+        tags,
+        registry,
+        tabSession,
+        automation,
+        onAutoStartChanged: enabled =>
+        {
+            if (string.IsNullOrEmpty(pipeSuffix))
+                AutoStart.Apply(enabled);
+        },
+        dataDirectory: dataDirectory);
+    automation.OnAutoOrganized = (record, origin) =>
+        NotificationSender.NotifyAutoOrganized(record, origin, automation.SettingsStore.Load(), pipeSuffix);
+    automation.Start();
+
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
@@ -210,17 +240,73 @@ using (instance)
         }
     }, null, TimeSpan.FromMinutes(1), TimeSpan.FromHours(1));
     Console.WriteLine($"归序后台服务 {version} 已启动：管道 {pipeName}，数据目录 {dataDirectory}，核对中断任务 {recovered} 个，索引 {indexHost.Index.Count:N0} 条。");
+
     FloatingBall? ball = null;
-    if (args.Contains("--ball"))
+    void StartBall()
     {
-        // 小样：拖到球上的文件只记下来，还不整理。正式版在这里交给分流规则。
+        if (ball is not null)
+            return;
+        Win32.SetProcessDpiAwarenessContext(-4);
         var log = Path.Combine(dataDirectory, "ball-drops.log");
         ball = new FloatingBall(paths => File.AppendAllLines(log, paths.Select(path => $"{DateTime.Now:s}\t{path}")));
         var thread = new Thread(() => ball.Run()) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
     }
+    void ToggleBall()
+    {
+        if (ball is not null)
+        {
+            ball.Close();
+            ball = null;
+        }
+        else
+        {
+            StartBall();
+        }
+    }
+    if (args.Contains("--ball"))
+        StartBall();
+
+    // 正常常驻或带 --tray 时挂载系统托盘图标；带 --pipe 的自动化测试不挂托盘。
+    TrayHost? tray = null;
+    if (string.IsNullOrEmpty(pipeSuffix) || args.Contains("--tray"))
+    {
+        tray = new TrayHost(
+            pendingCount: () => automation.Suggestions.PendingCount(),
+            isPaused: () => automation.SettingsStore.Load().IsPaused(DateTimeOffset.UtcNow),
+            isBallVisible: () => ball is not null,
+            openUi: extraArgs =>
+            {
+                if (NotificationSender.FindUiExecutable() is { } uiExe)
+                {
+                    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uiExe, extraArgs ?? "") { UseShellExecute = false })?.Dispose(); } catch { }
+                }
+            },
+            organizeDownloads: () =>
+            {
+                try
+                {
+                    if (automation.OrganizeDownloadsNow() is { } record)
+                        NotificationSender.NotifyAutoOrganized(record, "一键整理下载", automation.SettingsStore.Load(), pipeSuffix);
+                }
+                catch { }
+            },
+            togglePause: () =>
+            {
+                var s = automation.SettingsStore.Load();
+                s.PausedUntilUtc = s.IsPaused(DateTimeOffset.UtcNow) ? null : DateTimeOffset.UtcNow.AddHours(1).ToString("O");
+                automation.SettingsStore.Save(s);
+                tray?.RefreshTooltip();
+            },
+            toggleBall: ToggleBall,
+            exit: () => server.Stop());
+        automation.OnSuggestionsChanged = () => tray.RefreshTooltip();
+        tray.Start();
+    }
+
     await server.RunAsync();
+    tray?.Dispose();
     ball?.Close();
 }
 return 0;

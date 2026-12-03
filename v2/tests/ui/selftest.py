@@ -35,7 +35,7 @@ report = scratch / 'report.json'
 pipe = 'ui-' + uuid.uuid4().hex[:6]
 
 env = dict(os.environ, DOTNET_ROOT=str(Path(os.environ['LOCALAPPDATA']) / 'Microsoft' / 'dotnet'))
-server = subprocess.Popen([str(agent), '--data', str(data), '--pipe', pipe, '--recycle', str(recycle)],
+server = subprocess.Popen([str(agent), '--data', str(data), '--pipe', pipe, '--recycle', str(recycle), '--settle', '0.3'],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 failed = 1
 try:

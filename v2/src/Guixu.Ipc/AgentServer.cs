@@ -9,7 +9,8 @@ namespace Guixu.Ipc;
 /// 请求分三类：握手与退出、全局搜索、文件操作（op.* 与 recycle.*，改动磁盘的一次只执行一个）。
 /// </summary>
 public sealed class AgentServer(Organizer organizer, string pipeName, string version, int recovered, IndexHost? index = null, OperationEngine? operations = null,
-    Favorites? favorites = null, FileTags? tags = null, Registry? registry = null, TabSession? tabs = null)
+    Favorites? favorites = null, FileTags? tags = null, Registry? registry = null, TabSession? tabs = null,
+    AutomationEngine? automation = null, Action<bool>? onAutoStartChanged = null, string? dataDirectory = null)
 {
     private readonly CancellationTokenSource _stop = new();
     // 改动磁盘的请求一次只执行一个：多个界面窗口同时操作同一批文件时不会互相踩到。
@@ -111,6 +112,8 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 _ when request.Method.StartsWith("places.", StringComparison.Ordinal) => HandlePlaces(request),
                 _ when request.Method.StartsWith("tags.", StringComparison.Ordinal) => HandleTags(request),
                 _ when request.Method.StartsWith("organize.", StringComparison.Ordinal) => HandleOrganize(request),
+                _ when request.Method.StartsWith("automation.", StringComparison.Ordinal) => HandleAutomation(request),
+                _ when request.Method.StartsWith("suggestions.", StringComparison.Ordinal) => HandleSuggestions(request),
                 _ when request.Method.StartsWith("session.", StringComparison.Ordinal) => HandleSession(request),
                 _ => request.Fail($"未知请求：{request.Method}"),
             };
@@ -139,8 +142,17 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
             case OpMethods.History:
                 return request.Reply(IpcJson.Element(operations.History().Take(200).Select(record => new OpHistoryEntry
                 {
-                    TaskId = record.Id, Time = record.Time, Kind = record.Kind ?? "", Status = record.Status ?? "",
-                    Message = OpSummary.Describe(record), Undoable = operations.CanUndo(record),
+                    TaskId = record.Id,
+                    Time = record.Time,
+                    Kind = record.Kind ?? "",
+                    Origin = record.Origin,
+                    Status = record.Status ?? "",
+                    Message = OpSummary.Describe(record),
+                    Undoable = operations.CanUndo(record),
+                    Items = [.. record.Items.Take(50).Select(item => new OpItemDto
+                    {
+                        Op = item.Op ?? "", Source = item.Source, Target = item.Target, Status = item.Status, Error = item.Error.Length > 0 ? item.Error : null,
+                    })],
                 }).ToList(), IpcJson.Default.ListOpHistoryEntry));
             case OpMethods.RecycleList:
                 return request.Reply(IpcJson.Element(new RecycleReply
@@ -163,10 +175,10 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 var record = args.TaskId is null
                     ? operations.History().FirstOrDefault(operations.CanUndo) ?? throw new GuixuException("没有可以撤销的操作。")
                     : operations.Find(args.TaskId) ?? throw new GuixuException("找不到这条操作记录。");
-                var result = operations.Undo(record);
+                var result = operations.Undo(record, args.ItemIndex);
                 var reply = ReplyFor(operations, record);
                 reply.Message = result.Errors.Count == 0
-                    ? $"已撤销{OpKind.Label(record.Kind)}"
+                    ? args.ItemIndex is not null ? $"已撤销 1 项{OpKind.Label(record.Kind)}" : $"已撤销{OpKind.Label(record.Kind)}"
                     : $"已撤销 {result.Restored} 项；{result.Errors.Count} 项保留：{result.Errors[0]}";
                 return request.Reply(IpcJson.Element(reply, IpcJson.Default.OpReply));
             }
@@ -277,7 +289,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
         {
             case OrganizeMethods.Libraries:
                 return ReplyLibraries();
-            case OrganizeMethods.CreateLibrary:
+            case OrganizeMethods.CreateLibrary or OrganizeMethods.SaveLibrary:
                 if (registry is null)
                     return request.Fail("后台服务没有启用托管库清单。");
                 var create = request.Payload?.Deserialize(IpcJson.Default.CreateLibraryRequest) ?? new CreateLibraryRequest();
@@ -287,7 +299,11 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                     throw new GuixuException("请给托管库起一个名称。");
                 var standard = string.IsNullOrWhiteSpace(create.Standard) ? Standards.FileType : create.Standard;
                 List<Rule> rules;
-                if (!string.IsNullOrWhiteSpace(create.Template) && ManagedRules.Templates.TryGetValue(create.Template, out var template))
+                if (create.Rules is { Count: > 0 })
+                {
+                    rules = [.. create.Rules.Select(r => new Rule { Name = r.Name.Trim(), Match = r.Match.Trim() })];
+                }
+                else if (!string.IsNullOrWhiteSpace(create.Template) && ManagedRules.Templates.TryGetValue(create.Template, out var template))
                 {
                     standard = Standards.Combined;
                     rules = [.. template.Select(rule => rule.Clone())];
@@ -298,13 +314,22 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 }
                 registry.Save(new Profile
                 {
-                    Id = Guid.NewGuid().ToString("N")[..12],
+                    Id = string.IsNullOrWhiteSpace(create.Id) ? Guid.NewGuid().ToString("N")[..12] : create.Id,
                     Name = name,
                     Path = path,
                     Standard = standard,
                     Rules = rules,
-                    Fallback = "其他",
+                    Fallback = string.IsNullOrWhiteSpace(create.Fallback) ? "其他" : create.Fallback.Trim(),
+                    Hosting = string.IsNullOrWhiteSpace(create.Hosting) ? "index_only" : create.Hosting,
                 });
+                automation?.Reload();
+                return ReplyLibraries();
+            case OrganizeMethods.DeleteLibrary:
+                if (registry is null)
+                    return request.Fail("后台服务没有启用托管库清单。");
+                var removeId = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path ?? throw new GuixuException("没有给出托管库编号。");
+                registry.Remove(removeId);
+                automation?.Reload();
                 return ReplyLibraries();
             case OrganizeMethods.Preview:
                 var preview = request.Payload?.Deserialize(IpcJson.Default.OrganizePreviewRequest) ?? new OrganizePreviewRequest();
@@ -316,7 +341,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                     {
                         Source = row.Source,
                         Target = row.Target,
-                        RelativeTarget = Path.GetRelativePath(plan.Root, row.Target),
+                        RelativeTarget = plan.Root.Length > 0 ? Path.GetRelativePath(plan.Root, row.Target) : row.Target,
                         Size = row.Size,
                         Reason = row.Reason,
                         Conflict = row.Conflict is "无" ? null : row.Conflict,
@@ -326,13 +351,11 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 }, IpcJson.Default.OrganizePreviewReply));
             case OrganizeMethods.Apply:
                 var apply = request.Payload?.Deserialize(IpcJson.Default.OrganizeApplyRequest) ?? new OrganizeApplyRequest();
-                if (string.IsNullOrWhiteSpace(apply.Root))
-                    throw new GuixuException("没有给出整理目标根目录。");
                 if (apply.Rows.Count == 0)
                     throw new GuixuException("没有选中需要整理的文件。");
                 var confirmed = new OrganizePlan
                 {
-                    Root = apply.Root,
+                    Root = apply.Root ?? "",
                     Rows = [.. apply.Rows.Select(row => new PlanRow
                     {
                         Source = row.Source, Target = row.Target, Signature = row.Signature, Size = row.Size, Reason = row.Reason, Conflict = row.Conflict,
@@ -341,7 +364,12 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 _mutation.Wait();
                 try
                 {
-                    var done = operations.Organize(confirmed);
+                    var done = operations.Organize(confirmed, origin: apply.Origin);
+                    if (automation is not null && registry is not null)
+                    {
+                        foreach (var moved in done.Items.Where(i => i.Status == OpStatus.Done))
+                            automation.Suggestions.ObserveHabit(moved.Source, moved.Target, registry.Profiles);
+                    }
                     return request.Reply(IpcJson.Element(ReplyFor(operations, done), IpcJson.Default.OpReply));
                 }
                 finally
@@ -356,12 +384,25 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
         {
             Libraries = [.. (registry?.Profiles ?? []).Select(profile => new LibraryDto
             {
-                Id = profile.Id, Name = profile.Name, Path = profile.Path, Standard = profile.Standard, Fallback = profile.Fallback, Rules = profile.Rules.Count,
+                Id = profile.Id,
+                Name = profile.Name,
+                Path = profile.Path,
+                Standard = profile.Standard,
+                Fallback = profile.Fallback,
+                Hosting = profile.Hosting ?? "index_only",
+                Rules = profile.Rules.Count,
+                RuleItems = [.. profile.Rules.Select(r => new RuleDto { Name = r.Name, Match = r.Match })],
             })],
         }, IpcJson.Default.LibrariesReply));
 
         OrganizePlan BuildPlan(OrganizePreviewRequest args)
         {
+            if (args.Kind == "drop")
+            {
+                if (automation is null)
+                    throw new GuixuException("后台服务没有启用分流规则。");
+                return automation.PlanDropClassify(args.Paths ?? []);
+            }
             if (args.Kind == "in_place")
             {
                 if (string.IsNullOrWhiteSpace(args.Folder))
@@ -431,6 +472,271 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 return request.Reply();
             default:
                 return request.Fail($"未知请求：{request.Method}");
+        }
+    }
+
+    private IpcMessage HandleAutomation(IpcMessage request)
+    {
+        if (automation is null)
+            return request.Fail("后台服务没有启用自动化模块。");
+        switch (request.Method)
+        {
+            case AutomationMethods.Status:
+                return ReplyAutomation();
+            case AutomationMethods.SaveSettings:
+                var dto = request.Payload?.Deserialize(IpcJson.Default.AutomationSettingsDto) ?? new AutomationSettingsDto();
+                var current = automation.SettingsStore.Load();
+                var updated = new AutomationSettings
+                {
+                    DownloadWatchEnabled = dto.DownloadWatchEnabled,
+                    DownloadFolder = string.IsNullOrWhiteSpace(dto.DownloadFolder) ? null : dto.DownloadFolder.Trim(),
+                    DownloadMode = dto.DownloadMode is "auto" ? "auto" : "suggest",
+                    DirectDropAuto = dto.DirectDropAuto,
+                    CloseToTray = dto.CloseToTray,
+                    ClosePromptShown = dto.ClosePromptShown,
+                    AutoStart = dto.AutoStart,
+                    NotificationsEnabled = dto.NotificationsEnabled,
+                    DoNotDisturb = dto.DoNotDisturb,
+                    PausedUntilUtc = dto.PausedUntilUtc,
+                    DownloadExcluded = current.DownloadExcluded,
+                    DispatchRules = [.. dto.DispatchRules.Select(r => new DispatchRule
+                    {
+                        Id = r.Id, Name = r.Name.Trim(), Condition = r.Condition.Trim(),
+                        TargetLibraryId = string.IsNullOrWhiteSpace(r.TargetLibraryId) ? DispatchRule.InPlaceTarget : r.TargetLibraryId,
+                        Action = r.Action, DelayMinutes = r.DelayMinutes, Enabled = r.Enabled,
+                    })],
+                };
+                automation.SettingsStore.Save(updated);
+                onAutoStartChanged?.Invoke(updated.AutoStart);
+                automation.Reload();
+                return ReplyAutomation();
+            case AutomationMethods.Pause:
+                var pause = request.Payload?.Deserialize(IpcJson.Default.PauseRequest) ?? new PauseRequest();
+                var s = automation.SettingsStore.Load();
+                s.PausedUntilUtc = pause.Minutes == 0 ? null
+                    : pause.Minutes < 0 ? "forever"
+                    : DateTimeOffset.UtcNow.AddMinutes(pause.Minutes).ToString("O");
+                automation.SettingsStore.Save(s);
+                if (pause.Minutes == 0)
+                    automation.Wake();
+                return ReplyAutomation();
+            case AutomationMethods.SaveWatch:
+                var w = request.Payload?.Deserialize(IpcJson.Default.WatchDto) ?? new WatchDto();
+                if (string.IsNullOrWhiteSpace(w.Source) || !Directory.Exists(w.Source))
+                    throw new GuixuException("要监测的文件夹不存在。");
+                if (string.IsNullOrWhiteSpace(w.ProfileId))
+                    throw new GuixuException("请选择目标托管库。");
+                var watches = automation.WatchStore.LoadWatches();
+                var id = string.IsNullOrWhiteSpace(w.Id) ? Guid.NewGuid().ToString("N")[..12] : w.Id;
+                var existing = watches.FirstOrDefault(x => x.Id == id);
+                var config = new WatchConfig
+                {
+                    Id = id,
+                    Source = Paths.Resolve(w.Source),
+                    ProfileId = w.ProfileId,
+                    Enabled = w.Enabled,
+                    NewOnly = w.NewOnly,
+                    Mode = w.Mode is "auto" ? "auto" : "suggest",
+                    Baseline = w.NewOnly ? (existing?.Baseline ?? WatchScanner.Baseline(w.Source)) : null,
+                    Excluded = existing?.Excluded,
+                };
+                watches = [.. watches.Where(x => x.Id != id), config];
+                automation.WatchStore.SaveWatches(watches);
+                automation.Reload();
+                return ReplyAutomation();
+            case AutomationMethods.DeleteWatch:
+                var delId = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path ?? "";
+                automation.WatchStore.SaveWatches([.. automation.WatchStore.LoadWatches().Where(x => x.Id != delId)]);
+                automation.Reload();
+                return ReplyAutomation();
+            case AutomationMethods.OrganizeDownloads:
+                var record = automation.OrganizeDownloadsNow();
+                if (record is null)
+                    return request.Reply(IpcJson.Element(new OpReply { Kind = OpKind.Organize, Status = "skipped", Message = "下载文件夹里没有需要整理的文件。" }, IpcJson.Default.OpReply));
+                return request.Reply(IpcJson.Element(ReplyFor(automation.Operations, record), IpcJson.Default.OpReply));
+            case AutomationMethods.Simulate:
+                var sim = request.Payload?.Deserialize(IpcJson.Default.SimulateRequest) ?? new SimulateRequest();
+                var rows = DispatchPlanner.Simulate(sim.Folder, automation.SettingsStore.Load(), automation.Registry.Profiles, sim.ProfileId);
+                return request.Reply(IpcJson.Element(new SimulateReply
+                {
+                    Rows = [.. rows.Select(r => new SimulationRowDto
+                    {
+                        Source = r.Source, MatchedRule = r.MatchedRule, TargetLabel = r.TargetLabel,
+                        TargetPath = r.TargetPath, Action = r.Action, DelayMinutes = r.DelayMinutes, Reason = r.Reason,
+                    })],
+                }, IpcJson.Default.SimulateReply));
+            case AutomationMethods.ImportLegacy:
+                if (dataDirectory is null)
+                    throw new GuixuException("后台服务没有配置数据目录。");
+                var from = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path;
+                var sourceDir = string.IsNullOrWhiteSpace(from) ? LegacyImport.DefaultSource : from.Trim();
+                var report = LegacyImport.Run(sourceDir, dataDirectory);
+                if (registry is not null)
+                {
+                    var reloaded = new Registry(registry.FilePath);
+                    registry.Write(reloaded.Profiles);
+                }
+                if (tags is not null)
+                    tags.ImportCatalog(new Catalog(Path.Combine(dataDirectory, "catalog.sqlite3")));
+                automation.Reload();
+                return request.Reply(IpcJson.Element(new LegacyImportReply
+                {
+                    Profiles = report.Profiles, Watches = report.Watches, Tasks = report.Tasks, Tags = report.Tags,
+                }, IpcJson.Default.LegacyImportReply));
+            default:
+                return request.Fail($"未知请求：{request.Method}");
+        }
+
+        IpcMessage ReplyAutomation()
+        {
+            var settings = automation.SettingsStore.Load();
+            var rules = settings.DispatchRules.Count > 0 ? settings.DispatchRules : AutomationSettings.DefaultRules(automation.Registry.Profiles);
+            var legacyPath = LegacyImport.DefaultSource;
+            var marker = dataDirectory is null ? null : Path.Combine(dataDirectory, LegacyImport.MarkerName);
+            var legacyAvailable = (marker is null || !File.Exists(marker)) && LegacyImport.LooksLikeLegacyData(legacyPath);
+            return request.Reply(IpcJson.Element(new AutomationStatusReply
+            {
+                Settings = new AutomationSettingsDto
+                {
+                    DownloadWatchEnabled = settings.DownloadWatchEnabled,
+                    DownloadFolder = settings.ResolvedDownloadFolder(),
+                    DownloadMode = settings.DownloadMode,
+                    DirectDropAuto = settings.DirectDropAuto,
+                    CloseToTray = settings.CloseToTray,
+                    ClosePromptShown = settings.ClosePromptShown,
+                    AutoStart = settings.AutoStart,
+                    NotificationsEnabled = settings.NotificationsEnabled,
+                    DoNotDisturb = settings.DoNotDisturb,
+                    PausedUntilUtc = settings.PausedUntilUtc,
+                    DispatchRules = [.. rules.Select(r => new DispatchRuleDto
+                    {
+                        Id = r.Id, Name = r.Name, Condition = r.Condition, TargetLibraryId = r.TargetLibraryId,
+                        Action = r.Action, DelayMinutes = r.DelayMinutes, Enabled = r.Enabled,
+                    })],
+                },
+                PendingSuggestions = automation.Suggestions.PendingCount(),
+                Paused = settings.IsPaused(DateTimeOffset.UtcNow),
+                Delayed = [.. automation.DelayedFiles().Select(d => new DelayedFileDto
+                {
+                    Source = d.SourcePath, TargetLabel = d.TargetLabel, RemainingMinutes = d.RemainingMinutes,
+                })],
+                Watches = [.. automation.WatchStore.LoadWatches().Select(w => new WatchDto
+                {
+                    Id = w.Id, Source = w.Source, ProfileId = w.ProfileId,
+                    Enabled = w.Enabled == true, NewOnly = w.NewOnly == true, Mode = w.Mode ?? "auto",
+                })],
+                Templates = [.. ManagedRules.Templates.Keys],
+                LegacyAvailable = legacyAvailable,
+                LegacyPath = legacyAvailable ? legacyPath : null,
+            }, IpcJson.Default.AutomationStatusReply));
+        }
+    }
+
+    private IpcMessage HandleSuggestions(IpcMessage request)
+    {
+        if (automation is null || operations is null)
+            return request.Fail("后台服务没有启用建议中心。");
+        var args = request.Payload?.Deserialize(IpcJson.Default.SuggestionActionRequest) ?? new SuggestionActionRequest();
+        switch (request.Method)
+        {
+            case SuggestionMethods.List:
+                return ReplySuggestions(args.Origin);
+            case SuggestionMethods.Accept:
+                var ids = args.Ids is { Count: > 0 } given ? given : [.. automation.Suggestions.ListPending(args.Origin).Select(i => i.Id)];
+                TaskRecord record;
+                _mutation.Wait();
+                try
+                {
+                    record = automation.Suggestions.Accept(ids, operations, automation.Registry.Profiles, args.CustomDestination);
+                }
+                finally
+                {
+                    _mutation.Release();
+                }
+                automation.OnSuggestionsChanged?.Invoke();
+                return request.Reply(IpcJson.Element(ReplyFor(operations, record), IpcJson.Default.OpReply));
+            case SuggestionMethods.Ignore:
+                if (args.Ids is not { Count: > 0 })
+                    throw new GuixuException("没有给出要忽略的建议。");
+                var ignoredPaths = automation.Suggestions.Ignore(args.Ids);
+                automation.OnItemsUndone(ignoredPaths);
+                automation.OnSuggestionsChanged?.Invoke();
+                return ReplySuggestions(args.Origin);
+            case SuggestionMethods.CreateRule:
+                var settings = automation.SettingsStore.Load();
+                if (settings.DispatchRules.Count == 0)
+                    settings.DispatchRules = AutomationSettings.DefaultRules(automation.Registry.Profiles);
+                if (!string.IsNullOrWhiteSpace(args.PatternKey))
+                {
+                    var habit = automation.Suggestions.TopHabit();
+                    if (habit is not null && habit.PatternKey == args.PatternKey)
+                    {
+                        var profile = automation.Registry.Profiles.FirstOrDefault(p => p.Id == habit.LibraryId);
+                        if (profile is not null && profile.Standard is Standards.Keyword or Standards.Combined)
+                        {
+                            var cond = profile.Standard == Standards.Combined ? $"关键词={habit.Keyword}" : habit.Keyword;
+                            if (!profile.Rules.Any(r => string.Equals(r.Name, habit.Subfolder, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                var clone = profile.Clone();
+                                clone.Rules.Insert(0, new Rule { Name = habit.Subfolder, Match = cond });
+                                automation.Registry.Save(clone);
+                            }
+                        }
+                        settings.DispatchRules.Insert(0, new DispatchRule
+                        {
+                            Id = Guid.NewGuid().ToString("N")[..10],
+                            Name = $"含“{habit.Keyword}”归入{habit.LibraryName}",
+                            Condition = $"关键词={habit.Keyword}",
+                            TargetLibraryId = habit.LibraryId,
+                            Action = "auto",
+                        });
+                        automation.SettingsStore.Save(settings);
+                        automation.Suggestions.DismissHabit(habit.PatternKey);
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(args.Condition))
+                {
+                    settings.DispatchRules.Insert(0, new DispatchRule
+                    {
+                        Id = Guid.NewGuid().ToString("N")[..10],
+                        Name = string.IsNullOrWhiteSpace(args.RuleName) ? args.Condition : args.RuleName.Trim(),
+                        Condition = args.Condition.Trim(),
+                        TargetLibraryId = string.IsNullOrWhiteSpace(args.TargetLibraryId) ? DispatchRule.InPlaceTarget : args.TargetLibraryId,
+                        Action = "auto",
+                    });
+                    automation.SettingsStore.Save(settings);
+                }
+                automation.Reload();
+                return ReplySuggestions(args.Origin);
+            case SuggestionMethods.DismissHabit:
+                if (!string.IsNullOrWhiteSpace(args.PatternKey))
+                    automation.Suggestions.DismissHabit(args.PatternKey);
+                return ReplySuggestions(args.Origin);
+            default:
+                return request.Fail($"未知请求：{request.Method}");
+        }
+
+        IpcMessage ReplySuggestions(string? originFilter)
+        {
+            var all = automation.Suggestions.ListPending();
+            var counts = all.GroupBy(i => i.Origin).ToDictionary(g => g.Key, g => g.Count());
+            var filtered = string.IsNullOrWhiteSpace(originFilter) ? all : [.. all.Where(i => i.Origin == originFilter)];
+            var habit = automation.Suggestions.TopHabit();
+            return request.Reply(IpcJson.Element(new SuggestionsReply
+            {
+                Items = [.. filtered.Select(i => new SuggestionDto
+                {
+                    Id = i.Id, Source = i.SourcePath, Origin = i.Origin, LibraryId = i.LibraryId,
+                    TargetLabel = i.TargetLabel, TargetRoot = i.TargetRoot, TargetPath = i.TargetPath,
+                    Size = i.Size, Reason = i.Reason, Created = i.CreatedUnix,
+                })],
+                Habit = habit is null ? null : new HabitHintDto
+                {
+                    PatternKey = habit.PatternKey, Keyword = habit.Keyword, LibraryId = habit.LibraryId,
+                    LibraryName = habit.LibraryName, Subfolder = habit.Subfolder, Count = habit.Count,
+                },
+                Counts = counts,
+            }, IpcJson.Default.SuggestionsReply));
         }
     }
 

@@ -76,11 +76,67 @@ public sealed partial class MainWindow : Window
         Root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnRootPointerPressed), true);
         Activated += async (_, args) =>
         {
-            // 插拔移动磁盘后回到窗口时更新侧栏。
+            // 插拔移动磁盘后回到窗口时更新侧栏和建议数量。
             if (args.WindowActivationState != WindowActivationState.Deactivated && _ui is not null && Root.IsLoaded)
+            {
                 await ReloadDrivesAsync();
+                await LoadAutomationStatusAsync();
+            }
         };
+        AppWindow.Closing += OnAppWindowClosing;
         Closed += (_, _) => _watcher?.Dispose();
+    }
+
+    private bool _allowClose;
+
+    private async void OnAppWindowClosing(Microsoft.UI.Windowing.AppWindow sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs args)
+    {
+        if (_allowClose || _options.SelfTest is not null)
+            return;
+        if (_autoStatus is { Settings.ClosePromptShown: false } status)
+        {
+            args.Cancel = true;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot,
+                Title = "关闭主窗口时",
+                Content = "归序默认在关闭窗口后继续在系统托盘后台运行（仅占用几 MB 内存），用于监测下载文件夹和响应快捷整理。你也可以随时在“设置”里修改。",
+                PrimaryButtonText = "收到托盘继续运行（推荐）",
+                SecondaryButtonText = "直接退出归序",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary,
+                RequestedTheme = Root.ActualTheme,
+            };
+            var choice = await dialog.ShowAsync();
+            if (choice == ContentDialogResult.None)
+                return;
+            status.Settings.CloseToTray = choice == ContentDialogResult.Primary;
+            status.Settings.ClosePromptShown = true;
+            await SaveAutomationSettingsAsync(status.Settings);
+            if (!status.Settings.CloseToTray)
+                await _agent.SendAsync(Methods.Shutdown);
+            _allowClose = true;
+            Close();
+            return;
+        }
+        if (_autoStatus is { Settings.CloseToTray: false })
+        {
+            args.Cancel = true;
+            await _agent.SendAsync(Methods.Shutdown);
+            _allowClose = true;
+            Close();
+        }
+    }
+
+    internal async Task HandleExternalActivationAsync(string? openFolder, string? page)
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        ShowWindow(hwnd, 9);   // SW_RESTORE
+        SetForegroundWindow(hwnd);
+        if (!string.IsNullOrWhiteSpace(page))
+            await ShowPageAsync(page);
+        else if (!string.IsNullOrWhiteSpace(openFolder) && Directory.Exists(openFolder))
+            await NavigateAsync(new Location(openFolder, null));
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -94,8 +150,11 @@ public sealed partial class MainWindow : Window
         await LoadFavoritesAsync();
         await LoadLibrariesAsync();
         await LoadTagSummaryAsync();
+        await LoadAutomationStatusAsync();
         await UpdateRecycleSizeAsync();
         await OpenInitialTabsAsync();
+        if (_options.Page is { Length: > 0 } initialPage)
+            await ShowPageAsync(initialPage);
         FileList.Focus(FocusState.Programmatic);
         if (_options.SelfTest is { } report)
             await SelfTestAsync(report);
@@ -741,6 +800,10 @@ public sealed partial class MainWindow : Window
             if (bytes > 0)
                 text += " · " + Format.Size(bytes);
         }
+        if (_autoStatus is { } auto && (auto.Settings.DownloadWatchEnabled || auto.Watches.Any(w => w.Enabled) || _libraries.Any(l => l.Hosting is "suggest" or "auto")))
+        {
+            AgentText.Text = auto.Paused ? "自动整理已暂停" : "✓ 自动整理已开启";
+        }
         StatusText.Text = text;
     }
 
@@ -763,6 +826,8 @@ public sealed partial class MainWindow : Window
                 properties.Children.Add(Property("大小", entry.Size < 1024 ? Format.Size(entry.Size) : $"{Format.Size(entry.Size)}（{entry.Size:N0} 字节）"));
             properties.Children.Add(Property("修改时间", entry.ModifiedText));
             properties.Children.Add(Property("位置", Path.GetDirectoryName(entry.Path) ?? entry.Path));
+            if (!entry.IsFolder && Guixu.Core.ZoneIdentifier.Read(entry.Path) is { } origin && origin.Domain.Length > 0)
+                properties.Children.Add(Property("来源", origin.Domain));
             var organize = _ui.Primary("整理到…", Glyph.Wand);
             organize.Click += async (_, _) => await OpenOrganizeToTargetAsync([entry.Path]);
             var open = _ui.Secondary("打开", Glyph.Open);
@@ -856,4 +921,10 @@ public sealed partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint window, int command);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint window);
 }

@@ -15,10 +15,12 @@ public sealed partial class MainWindow
 {
     private readonly Dictionary<string, Button> _tools = [];
     private Button? _backButton, _forwardButton, _upButton;
-    /// <summary>当前打开的功能页：timeline、recycle；空表示在浏览文件。</summary>
+    /// <summary>当前打开的功能页：automation、timeline、recycle、settings；空表示在浏览文件。</summary>
     private string _page = "";
     private long _recycleBytes = -1;
     private string _recycleFilter = "";
+    private string _timelineFilter = "all";
+    private readonly HashSet<string> _expandedTimeline = [];
 
     private static readonly SolidColorBrush Transparent = new(Color.FromArgb(0, 0, 0, 0));
 
@@ -177,12 +179,26 @@ public sealed partial class MainWindow
     private async Task ShowPageAsync(string page)
     {
         EndRename();
+        CloseQuickPreview();
         _page = page;
         BrowserView.Visibility = Visibility.Collapsed;
         PageHost.Visibility = Visibility.Visible;
         BuildSidebar();
-        Title = (page == "timeline" ? "时间线" : "回收区") + " - 归序";
-        var content = page == "timeline" ? await TimelineAsync() : await RecycleAsync();
+        Title = page switch
+        {
+            "automation" => "自动化",
+            "timeline" => "时间线",
+            "recycle" => "回收区",
+            "settings" => "设置",
+            _ => "归序",
+        } + " - 归序";
+        UIElement content = page switch
+        {
+            "automation" => await AutomationPageAsync(),
+            "timeline" => await TimelineAsync(),
+            "settings" => await SettingsPageAsync(),
+            _ => await RecycleAsync(),
+        };
         if (_page == page)
             PageHost.Content = content;
     }
@@ -218,17 +234,41 @@ public sealed partial class MainWindow
     private static string DayLabel(DateTime day) =>
         day == DateTime.Today ? "今天" : day == DateTime.Today.AddDays(-1) ? "昨天" : day.Year == DateTime.Today.Year ? $"{day:M月d日}" : $"{day:yyyy年M月d日}";
 
-    /// <summary>时间线：按天分组的操作记录，能撤销的带“撤销”。</summary>
+    /// <summary>时间线：按天分组的操作记录，区分手动与自动来源，可展开查看逐文件明细并支持单项撤销或整批撤销。</summary>
     private async Task<UIElement> TimelineAsync()
     {
         var p = _ui.P;
         var (entries, error) = await _agent.CallAsync(OpMethods.History, null, IpcJson.Default.ListOpHistoryEntry);
-        var list = Ui.V(Space2);
+        var all = entries ?? [];
+        var filters = Ui.H(Space2);
+        foreach (var (key, label) in new[]
+        {
+            ("all", $"全部 {all.Count}"),
+            ("manual", $"手动 {all.Count(e => string.IsNullOrEmpty(e.Origin))}"),
+            ("auto", $"自动 {all.Count(e => !string.IsNullOrEmpty(e.Origin))}"),
+            ("attention", $"需要核对 {all.Count(e => e.Status is "interrupted" or "needs_attention")}"),
+        })
+        {
+            var target = key;
+            var chip = _ui.Chip(label, _timelineFilter == key ? p.Accent : (Color?)null);
+            chip.Tapped += async (_, _) => { _timelineFilter = target; await ShowPageAsync("timeline"); };
+            filters.Children.Add(chip);
+        }
+
+        var filtered = _timelineFilter switch
+        {
+            "manual" => all.Where(e => string.IsNullOrEmpty(e.Origin)).ToList(),
+            "auto" => all.Where(e => !string.IsNullOrEmpty(e.Origin)).ToList(),
+            "attention" => all.Where(e => e.Status is "interrupted" or "needs_attention").ToList(),
+            _ => all,
+        };
+
+        var list = Ui.V(Space2, filters);
         if (error is not null)
             list.Children.Add(_ui.Caption(error));
-        else if (entries is null or { Count: 0 })
-            list.Children.Add(_ui.Caption("还没有操作记录。在归序里新建、重命名、移动、复制或删除后，每一步都会记在这里。"));
-        foreach (var day in (entries ?? []).GroupBy(entry => DateTime.TryParse(entry.Time, out var time) ? time.Date : DateTime.MinValue))
+        else if (filtered.Count == 0)
+            list.Children.Add(_ui.Caption("没有符合条件的操作记录。"));
+        foreach (var day in filtered.GroupBy(entry => DateTime.TryParse(entry.Time, out var time) ? time.Date : DateTime.MinValue))
         {
             var heading = _ui.Caption(day.Key == DateTime.MinValue ? "时间不明" : DayLabel(day.Key), p.TextTertiary);
             heading.Margin = new Thickness(0, Space3, 0, 0);
@@ -238,7 +278,7 @@ public sealed partial class MainWindow
         }
         var refresh = _ui.Secondary("刷新", Glyph.Refresh);
         refresh.Click += async (_, _) => await ShowPageAsync("timeline");
-        return PageLayout("时间线", "在归序里做的每一步都有记录。能撤销的操作右侧有“撤销”，撤销时现状和记录对不上的项目会保留并说明原因。", list, refresh);
+        return PageLayout("时间线", "手动操作和自动整理分开标注；点开任意记录可查看逐文件去向，支持单文件撤销或整批撤销。", list, refresh);
     }
 
     private Border TimelineRow(OpHistoryEntry entry)
@@ -260,10 +300,13 @@ public sealed partial class MainWindow
         var icon = new Border
         {
             Width = 32, Height = 32, CornerRadius = RadiusSmall, Background = Ui.Brush(Ui.Tint(color, 0x22)),
-            Child = _ui.Icon(glyph, 16, color), VerticalAlignment = VerticalAlignment.Center,
+            Child = _ui.Icon(glyph, 16, color), VerticalAlignment = VerticalAlignment.Top,
         };
         var time = DateTime.TryParse(entry.Time, out var at) ? at.ToString("HH:mm") : "";
-        var meta = Ui.H(Space2, _ui.Caption($"{time} · {OpKind.Label(entry.Kind)}"));
+        var originChip = string.IsNullOrEmpty(entry.Origin)
+            ? _ui.Chip("手动")
+            : _ui.Chip($"自动 · {entry.Origin}", p.Accent, Glyph.Wand);
+        var meta = Ui.H(Space2, _ui.Caption($"{time} · {OpKind.Label(entry.Kind)}"), originChip);
         var status = entry.Status switch
         {
             "undone" => ("已撤销", p.TextSecondary),
@@ -275,15 +318,57 @@ public sealed partial class MainWindow
         };
         if (status is { } chip)
             meta.Children.Add(_ui.Chip(chip.Item1, chip.Item2));
-        UIElement action = new Border();
+
+        var expanded = _expandedTimeline.Contains(entry.TaskId);
+        var right = Ui.H(Space1);
+        right.VerticalAlignment = VerticalAlignment.Top;
+        if (entry.Items.Count > 0)
+        {
+            var toggle = _ui.Subtle(expanded ? "收起明细" : $"明细 ({entry.Items.Count})");
+            toggle.Click += async (_, _) =>
+            {
+                if (!_expandedTimeline.Remove(entry.TaskId))
+                    _expandedTimeline.Add(entry.TaskId);
+                await ShowPageAsync("timeline");
+            };
+            right.Children.Add(toggle);
+        }
         if (entry.Undoable)
         {
             var undo = _ui.Secondary("撤销", Glyph.Undo);
-            undo.VerticalAlignment = VerticalAlignment.Center;
             undo.Click += async (_, _) => await UndoAsync(entry.TaskId);
-            action = undo;
+            right.Children.Add(undo);
         }
-        return _ui.Card(Ui.Columns("auto,*,auto", Space3, icon, Ui.V(2, _ui.Text(entry.Message, wrap: true), meta), action), Space3);
+
+        var center = Ui.V(Space1, _ui.Text(entry.Message, wrap: true), meta);
+        if (expanded && entry.Items.Count > 0)
+        {
+            var details = Ui.V(4);
+            for (var i = 0; i < entry.Items.Count; i++)
+            {
+                var itemIndex = i;
+                var item = entry.Items[i];
+                var fromName = Path.GetFileName(item.Source.Length > 0 ? item.Source : item.Target);
+                var toText = item.Target.Length > 0 ? $"→ {item.Target}" : item.Status;
+                UIElement itemAction = item.Status == OpStatus.Done && entry.Undoable && entry.Items.Count > 1
+                    ? MakeItemUndoButton(entry.TaskId, itemIndex)
+                    : _ui.Caption(item.Status == ItemStatus.Undone ? "已撤销" : item.Error ?? "");
+                details.Children.Add(Ui.Columns("*,auto", Space2, Ui.V(1, _ui.Text(fromName, FontCaption), _ui.Caption(toText)), itemAction));
+            }
+            var detailBox = _ui.Card(details, Space2);
+            detailBox.Margin = new Thickness(0, Space1, 0, 0);
+            center.Children.Add(detailBox);
+        }
+        return _ui.Card(Ui.Columns("auto,*,auto", Space3, icon, center, right), Space3);
+    }
+
+    private Button MakeItemUndoButton(string taskId, int itemIndex)
+    {
+        var btn = _ui.Subtle("撤销此项", Glyph.Undo);
+        btn.Padding = new Thickness(Space2, 2, Space2, 2);
+        btn.MinHeight = 24;
+        btn.Click += async (_, _) => await UndoAsync(taskId, itemIndex);
+        return btn;
     }
 
     /// <summary>回收区：在归序里删除的项目，按删除时间从新到旧；可以恢复到原位置或彻底删除。</summary>
@@ -322,7 +407,12 @@ public sealed partial class MainWindow
 
     private Border RecycleRow(RecycleEntryDto entry)
     {
-        var deleted = DateTimeOffset.FromUnixTimeMilliseconds((long)(entry.Deleted * 1000)).LocalDateTime;
+        var p = _ui.P;
+        var deletedUtc = DateTimeOffset.FromUnixTimeMilliseconds((long)(entry.Deleted * 1000));
+        var deleted = deletedUtc.LocalDateTime;
+        var remainDays = Math.Max(0, (int)Math.Ceiling((deletedUtc + RecycleArea.DefaultKeep - DateTimeOffset.UtcNow).TotalDays));
+        var soon = remainDays <= 3;
+        var remainChip = _ui.Chip($"剩余 {remainDays} 天", soon ? p.Warning : p.TextSecondary, soon ? Glyph.Clock : null);
         var restore = _ui.Secondary("恢复", Glyph.Restore);
         restore.Click += async (_, _) => await RecycleActionAsync(OpMethods.RecycleRestore, [entry.Id], $"正在恢复“{entry.Name}”…");
         var purge = _ui.Subtle("彻底删除");
@@ -334,9 +424,9 @@ public sealed partial class MainWindow
         var actions = Ui.H(Space2, purge, restore);
         actions.VerticalAlignment = VerticalAlignment.Center;
         var details = Ui.V(2, _ui.Text(entry.Name), _ui.Caption($"原位置 {Path.GetDirectoryName(entry.Original)}"));
-        var when = _ui.Number($"{DayLabel(deleted.Date)} {deleted:HH:mm} 删除");
+        var when = _ui.Number($"{DayLabel(deleted.Date)} {deleted:HH:mm}");
         var size = _ui.Number(entry.Folder && entry.Size == 0 ? "" : Format.Size(entry.Size));
-        return _ui.Card(Ui.Columns("auto,*,150,80,auto", Space3, _ui.KindIcon(FileKinds.Of(entry.Name, entry.Folder), 32), details, when, size, actions), Space3);
+        return _ui.Card(Ui.Columns("auto,*,120,96,80,auto", Space3, _ui.KindIcon(FileKinds.Of(entry.Name, entry.Folder), 32), details, when, remainChip, size, actions), Space3);
     }
 
     private async Task RecycleActionAsync(string method, List<string> ids, string busy)

@@ -68,6 +68,26 @@ public static class Files
 
     public static bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
 
+    /// <summary>文件是否正被其他进程占用（如下载器尚未写完或安装程序正在运行）。目录或不存在时返回 false。</summary>
+    public static bool IsLocked(string path)
+    {
+        if (!File.Exists(path))
+            return false;
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException exception) when (Errors.Win32Code(exception) is 32 or 33)
+        {
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     /// <summary>符号链接或目录联接。</summary>
     public static bool IsLink(string path)
     {

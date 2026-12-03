@@ -96,6 +96,20 @@ public sealed partial class MainWindow
         await RefreshOrganizePreviewAsync();
     }
 
+    private async Task OpenDropClassifyDrawerAsync(IReadOnlyList<string> paths)
+    {
+        EndRename();
+        CloseQuickPreview();
+        _orgKind = "drop";
+        _orgPaths = [.. paths];
+        _orgFolder = "";
+        _orgPreview = null;
+        _orgExcluded = [];
+        _orgError = null;
+        OrganizeHost.Visibility = Visibility.Visible;
+        await RefreshOrganizePreviewAsync();
+    }
+
     private async Task RefreshOrganizePreviewAsync()
     {
         _orgError = null;
@@ -132,7 +146,12 @@ public sealed partial class MainWindow
         }
         ShowToast($"正在整理 {rows.Count} 个文件…", busy: true);
         var (reply, error) = await _agent.CallAsync(OrganizeMethods.Apply,
-            IpcJson.Element(new OrganizeApplyRequest { Root = _orgPreview.Root, Rows = rows }, IpcJson.Default.OrganizeApplyRequest),
+            IpcJson.Element(new OrganizeApplyRequest
+            {
+                Root = _orgPreview.Root,
+                Origin = _orgKind == "drop" ? "拖入分类" : null,
+                Rows = rows,
+            }, IpcJson.Default.OrganizeApplyRequest),
             IpcJson.Default.OpReply);
         if (reply is null)
         {
@@ -143,6 +162,7 @@ public sealed partial class MainWindow
         ShowToast(reply.Message, reply.Undoable ? reply.TaskId : null, warning: reply.Status != "completed");
         await RefreshAsync();
         await LoadTagSummaryAsync();
+        await LoadAutomationStatusAsync();
         return reply;
     }
 
@@ -150,7 +170,10 @@ public sealed partial class MainWindow
     {
         var p = _ui.P;
         var isInPlace = _orgKind == "in_place";
-        var titleText = isInPlace ? $"整理此文件夹 · {DisplayName(_orgFolder)}" : $"整理到指定目标（{_orgPaths.Count} 项）";
+        var isDrop = _orgKind == "drop";
+        var titleText = isInPlace ? $"整理此文件夹 · {DisplayName(_orgFolder)}"
+            : isDrop ? $"自动分类预览（{_orgPaths.Count} 项）"
+            : $"整理到指定目标（{_orgPaths.Count} 项）";
         var subtitleText = isInPlace ? _orgFolder : "确认预览后再移动文件，整批操作可按 Ctrl+Z 撤销。";
 
         var close = _ui.IconButton(Glyph.Cancel);
@@ -159,7 +182,24 @@ public sealed partial class MainWindow
 
         // 配置区
         var config = Ui.V(Space2);
-        if (isInPlace)
+        if (isDrop)
+        {
+            var alwaysAuto = new CheckBox
+            {
+                Content = "以后拖入“自动分类”时直接归位，不再展示预览",
+                IsChecked = _autoStatus?.Settings.DirectDropAuto == true,
+            };
+            alwaysAuto.Click += async (_, _) =>
+            {
+                if (_autoStatus is not null)
+                {
+                    _autoStatus.Settings.DirectDropAuto = alwaysAuto.IsChecked == true;
+                    await SaveAutomationSettingsAsync(_autoStatus.Settings);
+                }
+            };
+            config.Children.Add(alwaysAuto);
+        }
+        else if (isInPlace)
         {
             var modes = new ComboBox { Header = "分类方式", HorizontalAlignment = HorizontalAlignment.Stretch };
             var modeItems = new (string Key, string Label)[] { ("type", "按文件类型"), ("date", "按修改月份"), ("type_date", "先按类型再按月份") };

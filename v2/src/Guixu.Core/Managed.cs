@@ -22,6 +22,8 @@ public sealed class Profile
     [JsonPropertyName("standard")] public string Standard { get; set; } = "";
     [JsonPropertyName("rules")] public List<Rule> Rules { get; set; } = [];
     [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
+    /// <summary>文件夹托管三档：index_only（仅索引，默认）、suggest（先建议）、auto（自动整理根目录新文件）。</summary>
+    [JsonPropertyName("hosting")] public string? Hosting { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
 
     public Profile Clone() => new()
@@ -32,6 +34,7 @@ public sealed class Profile
         Standard = Standard,
         Rules = [.. Rules.Select(rule => rule.Clone())],
         Fallback = Fallback,
+        Hosting = Hosting,
         Extra = Extra is null ? null : new(Extra),
     };
 }
@@ -122,10 +125,12 @@ public static partial class ManagedRules
                 throw new GuixuException("子文件夹名称不能重复。");
             var terms = SplitTerms(rule.Match);
             if (profile.Standard == Standards.Combined)
-                ParseConditions(rule.Match);
+                RuleMatcher.Parse(rule.Match);
             if (profile.Standard == Standards.Month && terms.Any(term => !MonthPattern().IsMatch(term)))
                 throw new GuixuException("月份请填写 YYYY-MM，例如 2026-09。");
         }
+        if (profile.Hosting is not (null or "" or "index_only" or "suggest" or "auto"))
+            throw new GuixuException("文件夹托管档位无效。");
         if (names.Contains(SafeName(profile.Fallback).ToLowerInvariant()))
             throw new GuixuException("未匹配文件夹需使用单独的名称。");
     }
@@ -143,12 +148,7 @@ public static partial class ManagedRules
             bool matched;
             if (standard == Standards.Combined)
             {
-                matched = ParseConditions(rule.Match).All(condition => condition.Key switch
-                {
-                    "关键词" => condition.Value.Any(lowered.Contains),
-                    "扩展名" => condition.Value.Select(term => term.TrimStart('.')).Contains(extension),
-                    _ => condition.Value.Contains(Month(source)),
-                });
+                matched = RuleMatcher.Matches(source, rule.Match);
             }
             else if (standard == Standards.Keyword)
             {
@@ -288,6 +288,64 @@ public static partial class ManagedRules
         }
         var unique = skipped.GroupBy(item => (item.Source.ToLowerInvariant(), item.Reason)).Select(group => group.Last()).ToList();
         return new OrganizePlan { Root = root, Rows = rows, SkippedItems = unique };
+    }
+
+    /// <summary>
+    /// 文件夹托管：托管库根目录自身出现新文件时，按该库规则归入子文件夹（允许来源位于托管库根目录）。
+    /// 子文件夹本身和隐藏文件自动跳过。
+    /// </summary>
+    public static OrganizePlan HostingPlan(Profile profile, IEnumerable<string>? files = null)
+    {
+        CheckProfile(profile);
+        var root = Paths.Resolve(profile.Path, strict: true);
+        if (!Directory.Exists(root))
+            throw new GuixuException("托管目录不存在。");
+        var candidates = files is not null
+            ? files.Select(System.IO.Path.GetFullPath)
+            : Directory.EnumerateFiles(root);
+        var rows = new List<PlanRow>();
+        var skipped = new List<SkippedItem>();
+        var reserved = new HashSet<string>();
+        foreach (var candidate in candidates.OrderBy(path => path.ToLowerInvariant(), StringComparer.Ordinal))
+        {
+            try
+            {
+                var reason = Files.SkipReason(candidate);
+                if (reason.Length > 0)
+                {
+                    skipped.Add(new SkippedItem { Source = candidate, Reason = reason });
+                    continue;
+                }
+                var source = Paths.Resolve(candidate, strict: true);
+                var sourceDirectory = System.IO.Path.GetDirectoryName(source)!;
+                if (!Paths.Same(sourceDirectory, root))
+                {
+                    skipped.Add(new SkippedItem { Source = source, Reason = "不在托管库根目录" });
+                    continue;
+                }
+                var name = System.IO.Path.GetFileName(source);
+                var (destination, matchReason) = Classify(source, profile);
+                var directory = System.IO.Path.Combine(root, destination);
+                Paths.Validate(root, System.IO.Path.Combine(directory, name));
+                var target = Files.FreeTarget(directory, name, reserved, out var renamed);
+                var signature = Files.Signature(source);
+                rows.Add(new PlanRow
+                {
+                    Source = source,
+                    SourceRoot = root,
+                    Target = target,
+                    Signature = signature,
+                    Size = signature[0],
+                    Reason = matchReason,
+                    Conflict = renamed ? "重名，已编号" : "无",
+                });
+            }
+            catch (Exception exception) when (Errors.IsExpected(exception))
+            {
+                skipped.Add(new SkippedItem { Source = candidate, Reason = Errors.Text(exception) });
+            }
+        }
+        return new OrganizePlan { Root = root, Rows = rows, SkippedItems = skipped };
     }
 
     private static string Month(string source) => File.GetLastWriteTime(source).ToString("yyyy-MM");

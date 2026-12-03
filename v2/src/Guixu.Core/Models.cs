@@ -84,6 +84,8 @@ public sealed class TaskRecord
     [JsonPropertyName("retry_of")] public string? RetryOf { get; set; }
     /// <summary>统一操作引擎的记录类型（见 <see cref="OpKind"/>）；整理任务没有这一项。</summary>
     [JsonPropertyName("kind")] public string? Kind { get; set; }
+    /// <summary>操作来源：手动操作为空；自动或快捷入口填“下载监测”“文件夹托管”“建议中心”“拖入分类”等。</summary>
+    [JsonPropertyName("origin")] public string? Origin { get; set; }
     [JsonPropertyName("skipped_items")] public List<SkippedItem>? SkippedItems { get; set; }
     [JsonPropertyName("items")] public List<TaskItem> Items { get; set; } = [];
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
@@ -144,6 +146,7 @@ public sealed class SignatureConverter : JsonConverter<long[]>
 [JsonSerializable(typeof(LegacyImportReport))]
 [JsonSerializable(typeof(FavoriteList))]
 [JsonSerializable(typeof(TabState))]
+[JsonSerializable(typeof(AutomationSettings))]
 internal sealed partial class GuixuJsonContext : JsonSerializerContext;
 
 internal static class GuixuJson

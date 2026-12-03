@@ -1,0 +1,531 @@
+namespace Guixu.Core;
+
+/// <summary>延迟整理队列里的一项：例如刚下载的安装包等待 30 分钟后再归位。</summary>
+public sealed record DelayedFileInfo(string SourcePath, string TargetLabel, int RemainingMinutes);
+
+/// <summary>
+/// 后台自动化总控：统一监听下载文件夹、1.4.0 监测目录（watchers.json）和设为“先建议/自动整理”的托管库根目录。
+/// 空闲时不扫盘，由系统变更通知唤醒稳定检查定时器；满足稳定时长且未被占用后才归位或写入建议中心。
+/// 用户撤销回监测目录的文件自动加入排除清单，不再重复移走。
+/// </summary>
+public sealed class AutomationEngine : IDisposable
+{
+    private readonly Lock _gate = new();
+    private readonly Func<Func<TaskRecord?>, TaskRecord?> _exclusive;
+    private readonly double _settleSeconds;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly List<FileSystemWatcher> _watchers = [];
+    private readonly Dictionary<string, (long Size, long MtimeTicks, double Since)> _observed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> _attempted = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DelayedFileInfo> _delayed = new(StringComparer.OrdinalIgnoreCase);
+    private Timer? _timer;
+    private int _dirty;
+    private bool _disposed;
+
+    public AutomationSettingsStore SettingsStore { get; }
+    public WatchStore WatchStore { get; }
+    public Registry Registry { get; }
+    public SuggestionStore Suggestions { get; }
+    public OperationEngine Operations { get; }
+
+    /// <summary>自动整理完成一批文件时触发（供后台服务发送系统通知）。</summary>
+    public Action<TaskRecord, string>? OnAutoOrganized { get; set; }
+
+    /// <summary>建议列表数量变化时触发（供托盘更新角标）。</summary>
+    public Action? OnSuggestionsChanged { get; set; }
+
+    public AutomationEngine(
+        string dataDirectory,
+        OperationEngine operations,
+        Registry registry,
+        Func<Func<TaskRecord?>, TaskRecord?>? exclusive = null,
+        double settleSeconds = 4.0,
+        Func<DateTimeOffset>? clock = null)
+    {
+        SettingsStore = new AutomationSettingsStore(Path.Combine(dataDirectory, "automation.json"));
+        WatchStore = new WatchStore(Path.Combine(dataDirectory, "watchers.json"));
+        Suggestions = new SuggestionStore(Path.Combine(dataDirectory, "suggestions.sqlite3"));
+        Registry = registry;
+        Operations = operations;
+        _exclusive = exclusive ?? (work => work());
+        _settleSeconds = settleSeconds;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        Operations.OnUndone = OnItemsUndone;
+    }
+
+    public List<DelayedFileInfo> DelayedFiles()
+    {
+        lock (_gate)
+            return [.. _delayed.Values];
+    }
+
+    public void Start()
+    {
+        RebuildWatchers();
+        Wake();
+    }
+
+    /// <summary>设置、监测目录或托管库变更后重建文件变更监听。</summary>
+    public void Reload()
+    {
+        RebuildWatchers();
+        Wake();
+    }
+
+    private void RebuildWatchers()
+    {
+        lock (_gate)
+        {
+            foreach (var old in _watchers)
+                old.Dispose();
+            _watchers.Clear();
+            if (_disposed)
+                return;
+
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var settings = SettingsStore.Load();
+            if (settings.DownloadWatchEnabled)
+            {
+                var dl = settings.ResolvedDownloadFolder();
+                if (Directory.Exists(dl))
+                    folders.Add(dl);
+            }
+            foreach (var watch in WatchStore.LoadWatches().Where(w => w.Enabled == true && Directory.Exists(w.Source)))
+                folders.Add(watch.Source);
+            foreach (var profile in Registry.Profiles.Where(p => p.Hosting is "suggest" or "auto" && Directory.Exists(p.Path)))
+                folders.Add(profile.Path);
+
+            foreach (var folder in folders)
+            {
+                try
+                {
+                    var watcher = new FileSystemWatcher(folder)
+                    {
+                        IncludeSubdirectories = false,
+                        InternalBufferSize = 32 * 1024,
+                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite,
+                    };
+                    watcher.Created += (_, _) => Wake();
+                    watcher.Changed += (_, _) => Wake();
+                    watcher.Renamed += (_, _) => Wake();
+                    watcher.Error += (_, _) => Wake();
+                    watcher.EnableRaisingEvents = true;
+                    _watchers.Add(watcher);
+                }
+                catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    /// <summary>收到文件变更通知时唤醒稳定检查定时器；所有文件稳定处理完后定时器自动休眠，空闲时零轮询。</summary>
+    public void Wake()
+    {
+        if (_disposed)
+            return;
+        Interlocked.Exchange(ref _dirty, 1);
+        lock (_gate)
+        {
+            var interval = TimeSpan.FromMilliseconds(Math.Clamp(_settleSeconds * 350, 80, 1500));
+            if (_timer is null)
+                _timer = new Timer(_ => Tick(), null, interval, interval);
+            else
+                _timer.Change(interval, interval);
+        }
+    }
+
+    /// <summary>执行一次扫描与稳定检查（测试可直接调用）。返回是否还有未稳定或延迟等待中的文件。</summary>
+    public bool Tick()
+    {
+        if (_disposed)
+            return false;
+        Interlocked.Exchange(ref _dirty, 0);
+        var now = _clock();
+        var nowSec = now.ToUnixTimeMilliseconds() / 1000.0;
+        var settings = SettingsStore.Load();
+        if (settings.IsPaused(now))
+            return false;
+
+        var profiles = Registry.Profiles;
+        var watches = WatchStore.LoadWatches();
+        var keepPolling = false;
+        var liveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var nextDelayed = new Dictionary<string, DelayedFileInfo>(StringComparer.OrdinalIgnoreCase);
+        var suggestionsAdded = false;
+
+        // 1. 下载文件夹监测（走分流规则）
+        if (settings.DownloadWatchEnabled)
+        {
+            var dl = settings.ResolvedDownloadFolder();
+            if (Directory.Exists(dl) && !Files.IsLink(dl))
+            {
+                var excluded = settings.DownloadExcluded.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var readyRows = new List<PlanRow>();
+                var reserved = new HashSet<string>();
+                foreach (var file in SafeFiles(dl))
+                {
+                    var key = "dl|" + Paths.Key(file.FullName);
+                    if (excluded.Contains(Paths.Key(file.FullName)))
+                        continue;
+                    if (!IsSettled(key, file, nowSec, liveKeys, ref keepPolling))
+                        continue;
+                    if (Files.IsLocked(file.FullName))
+                    {
+                        keepPolling = true;
+                        continue;
+                    }
+                    var decision = DispatchPlanner.Evaluate(file.FullName, settings, profiles, now);
+                    if (decision.Action == "stay" || Paths.Same(dl, decision.TargetDirectory))
+                        continue;
+                    var label = decision.Library is not null
+                        ? $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}"
+                        : Path.GetFileName(decision.TargetDirectory);
+                    if (decision.Action == "delay")
+                    {
+                        var ageMinutes = (now - new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero)).TotalMinutes;
+                        if (ageMinutes < decision.DelayMinutes)
+                        {
+                            var remain = Math.Max(1, (int)Math.Ceiling(decision.DelayMinutes - ageMinutes));
+                            nextDelayed[file.FullName] = new DelayedFileInfo(file.FullName, label, remain);
+                            keepPolling = true;
+                            continue;
+                        }
+                    }
+                    if (decision.Action == "suggest")
+                    {
+                        var target = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out _);
+                        if (Suggestions.UpsertPending(file.FullName, "下载监测", decision.Library?.Id, label, decision.TargetRoot, target, decision.Reason))
+                            suggestionsAdded = true;
+                        _attempted[key] = nowSec;
+                        continue;
+                    }
+                    // auto（或到期的 delay）
+                    var autoTarget = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out var renamed);
+                    var sig = Files.Signature(file.FullName);
+                    readyRows.Add(new PlanRow
+                    {
+                        Source = file.FullName,
+                        SourceRoot = dl,
+                        Target = autoTarget,
+                        Signature = sig,
+                        Size = sig[0],
+                        Reason = decision.Reason,
+                        Conflict = renamed ? "重名，已编号" : null,
+                    });
+                    _attempted[key] = nowSec;
+                }
+                if (readyRows.Count > 0)
+                    RunAutoBatch(readyRows, "下载监测");
+            }
+        }
+
+        // 2. 兼容 1.4.0 的独立监测目录（watchers.json）
+        foreach (var watch in watches.Where(w => w.Enabled == true && Directory.Exists(w.Source) && !Files.IsLink(w.Source)))
+        {
+            var profile = profiles.FirstOrDefault(p => p.Id == watch.ProfileId);
+            if (profile is null || !Directory.Exists(profile.Path))
+                continue;
+            var excluded = (watch.Excluded ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var readyFiles = new List<string>();
+            foreach (var file in SafeFiles(watch.Source))
+            {
+                var norm = Paths.Key(file.FullName);
+                if (excluded.Contains(norm))
+                    continue;
+                if (watch.NewOnly == true && watch.Baseline is not null && watch.Baseline.TryGetValue(norm, out var baseId))
+                {
+                    try
+                    {
+                        var stat = Files.Stat(file.FullName);
+                        if (baseId.Length == 2 && baseId[0] == stat.Device && baseId[1] == stat.FileId)
+                            continue;
+                    }
+                    catch (Exception exception) when (Errors.IsExpected(exception))
+                    {
+                        continue;
+                    }
+                }
+                var key = $"w:{watch.Id}|" + norm;
+                if (!IsSettled(key, file, nowSec, liveKeys, ref keepPolling))
+                    continue;
+                if (Files.IsLocked(file.FullName))
+                {
+                    keepPolling = true;
+                    continue;
+                }
+                readyFiles.Add(file.FullName);
+                _attempted[key] = nowSec;
+            }
+            if (readyFiles.Count == 0)
+                continue;
+            var plan = ManagedRules.TransferPlan(profile, files: readyFiles);
+            if (plan.Rows.Count == 0)
+                continue;
+            var originLabel = $"{Path.GetFileName(watch.Source.TrimEnd('\\'))}监测";
+            if (watch.Mode == "suggest")
+            {
+                foreach (var row in plan.Rows)
+                {
+                    var sub = Path.GetFileName(Path.GetDirectoryName(row.Target)!);
+                    if (Suggestions.UpsertPending(row.Source, originLabel, profile.Id, $"{profile.Name} › {sub}", plan.Root, row.Target, row.Reason ?? ""))
+                        suggestionsAdded = true;
+                }
+            }
+            else
+            {
+                RunAutoBatch(plan.Rows, originLabel, plan.Root);
+            }
+        }
+
+        // 3. 文件夹托管三档（suggest / auto）
+        foreach (var profile in profiles.Where(p => p.Hosting is "suggest" or "auto" && Directory.Exists(p.Path) && !Files.IsLink(p.Path)))
+        {
+            var readyFiles = new List<string>();
+            foreach (var file in SafeFiles(profile.Path))
+            {
+                var norm = Paths.Key(file.FullName);
+                if (settings.DownloadExcluded.Contains(norm))
+                    continue;
+                var key = $"h:{profile.Id}|" + norm;
+                if (!IsSettled(key, file, nowSec, liveKeys, ref keepPolling))
+                    continue;
+                if (Files.IsLocked(file.FullName))
+                {
+                    keepPolling = true;
+                    continue;
+                }
+                readyFiles.Add(file.FullName);
+                _attempted[key] = nowSec;
+            }
+            if (readyFiles.Count == 0)
+                continue;
+            var plan = ManagedRules.HostingPlan(profile, readyFiles);
+            if (plan.Rows.Count == 0)
+                continue;
+            if (profile.Hosting == "suggest")
+            {
+                foreach (var row in plan.Rows)
+                {
+                    var sub = Path.GetFileName(Path.GetDirectoryName(row.Target)!);
+                    if (Suggestions.UpsertPending(row.Source, "文件夹托管", profile.Id, $"{profile.Name} › {sub}", plan.Root, row.Target, row.Reason ?? ""))
+                        suggestionsAdded = true;
+                }
+            }
+            else
+            {
+                RunAutoBatch(plan.Rows, "文件夹托管", plan.Root);
+            }
+        }
+
+        lock (_gate)
+        {
+            _delayed.Clear();
+            foreach (var (k, v) in nextDelayed)
+                _delayed[k] = v;
+            foreach (var stale in _observed.Keys.Where(k => !liveKeys.Contains(k)).ToList())
+            {
+                _observed.Remove(stale);
+                _attempted.Remove(stale);
+            }
+            if (!keepPolling && Volatile.Read(ref _dirty) == 0)
+                _timer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+
+        if (suggestionsAdded)
+            OnSuggestionsChanged?.Invoke();
+        return keepPolling;
+    }
+
+    /// <summary>一键立即整理下载文件夹（忽略延迟和“仅建议”，把所有命中分流规则的稳定文件立即归位）。</summary>
+    public TaskRecord? OrganizeDownloadsNow()
+    {
+        var settings = SettingsStore.Load();
+        var dl = settings.ResolvedDownloadFolder();
+        if (!Directory.Exists(dl))
+            throw new GuixuException("找不到下载文件夹。");
+        var effective = new AutomationSettings
+        {
+            DownloadMode = "auto",
+            DispatchRules = settings.DispatchRules,
+        };
+        var profiles = Registry.Profiles;
+        var rows = new List<PlanRow>();
+        var reserved = new HashSet<string>();
+        foreach (var file in SafeFiles(dl))
+        {
+            if (Files.IsLocked(file.FullName))
+                continue;
+            var decision = DispatchPlanner.Evaluate(file.FullName, effective, profiles);
+            if (decision.Action == "stay" || Paths.Same(dl, decision.TargetDirectory))
+                continue;
+            var target = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out var renamed);
+            var sig = Files.Signature(file.FullName);
+            rows.Add(new PlanRow
+            {
+                Source = file.FullName,
+                SourceRoot = dl,
+                Target = target,
+                Signature = sig,
+                Size = sig[0],
+                Reason = decision.Reason,
+                Conflict = renamed ? "重名，已编号" : null,
+            });
+        }
+        if (rows.Count == 0)
+            return null;
+        return _exclusive(() => Operations.Organize(new OrganizePlan { Root = "", Rows = rows }, origin: "一键整理下载"));
+    }
+
+    /// <summary>拖入自动分类：生成预览或直接按分流规则归位。</summary>
+    public OrganizePlan PlanDropClassify(IEnumerable<string> paths)
+    {
+        var settings = SettingsStore.Load();
+        var effective = new AutomationSettings { DownloadMode = "auto", DispatchRules = settings.DispatchRules };
+        var profiles = Registry.Profiles;
+        var rows = new List<PlanRow>();
+        var skipped = new List<SkippedItem>();
+        var reserved = new HashSet<string>();
+        foreach (var raw in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var full = Path.GetFullPath(raw);
+            if (!File.Exists(full))
+            {
+                skipped.Add(new SkippedItem { Source = full, Reason = Directory.Exists(full) ? "子文件夹不自动分流" : "文件不存在" });
+                continue;
+            }
+            if (Files.IsLink(full))
+            {
+                skipped.Add(new SkippedItem { Source = full, Reason = "链接未处理" });
+                continue;
+            }
+            var decision = DispatchPlanner.Evaluate(full, effective, profiles);
+            if (decision.Action == "stay" || Paths.Same(Path.GetDirectoryName(full)!, decision.TargetDirectory))
+            {
+                skipped.Add(new SkippedItem { Source = full, Reason = decision.Reason });
+                continue;
+            }
+            var target = Files.FreeTarget(decision.TargetDirectory, Path.GetFileName(full), reserved, out var renamed);
+            var sig = Files.Signature(full);
+            rows.Add(new PlanRow
+            {
+                Source = full,
+                SourceRoot = Path.GetDirectoryName(full),
+                Target = target,
+                Signature = sig,
+                Size = sig[0],
+                Reason = decision.Reason,
+                Conflict = renamed ? "重名，已编号" : null,
+            });
+        }
+        return new OrganizePlan { Root = "", Rows = rows, SkippedItems = skipped };
+    }
+
+    /// <summary>撤销恢复回监视目录的文件：加入排除清单，防止刚撤回又被监测移走。</summary>
+    public void OnItemsUndone(IReadOnlyList<string> restoredPaths)
+    {
+        var settings = SettingsStore.Load();
+        var dl = settings.ResolvedDownloadFolder();
+        var hostedRoots = Registry.Profiles.Where(p => p.Hosting is "suggest" or "auto").Select(p => p.Path).ToList();
+        var settingsChanged = false;
+
+        var watches = WatchStore.LoadWatches();
+        var watchesChanged = false;
+
+        foreach (var path in restoredPaths)
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(dir))
+                continue;
+            var key = Paths.Key(path);
+            if (Paths.Same(dir, dl) || hostedRoots.Any(root => Paths.Same(dir, root)))
+            {
+                if (!settings.DownloadExcluded.Contains(key, StringComparer.OrdinalIgnoreCase))
+                {
+                    settings.DownloadExcluded.Add(key);
+                    settingsChanged = true;
+                }
+            }
+            foreach (var watch in watches.Where(w => Paths.Same(dir, w.Source)))
+            {
+                watch.Excluded ??= [];
+                if (!watch.Excluded.Contains(key, StringComparer.OrdinalIgnoreCase))
+                {
+                    watch.Excluded.Add(key);
+                    watchesChanged = true;
+                }
+            }
+        }
+        if (settingsChanged)
+            SettingsStore.Save(settings);
+        if (watchesChanged)
+            WatchStore.SaveWatches(watches);
+    }
+
+    private void RunAutoBatch(List<PlanRow> rows, string origin, string root = "")
+    {
+        var record = _exclusive(() => Operations.Organize(new OrganizePlan { Root = root, Rows = rows }, origin: origin));
+        if (record is not null && record.Items.Any(i => i.Status == OpStatus.Done))
+            OnAutoOrganized?.Invoke(record, origin);
+    }
+
+    private bool IsSettled(string key, FileInfo file, double nowSec, HashSet<string> liveKeys, ref bool keepPolling)
+    {
+        (long Size, long Mtime) sig;
+        try
+        {
+            if ((file.Attributes & FileAttributes.ReparsePoint) != 0)
+                return false;
+            sig = (file.Length, file.LastWriteTimeUtc.Ticks);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+            return false;
+        }
+        liveKeys.Add(key);
+        lock (_gate)
+        {
+            if (!_observed.TryGetValue(key, out var prev) || prev.Size != sig.Size || prev.MtimeTicks != sig.Mtime)
+            {
+                _observed[key] = (sig.Size, sig.Mtime, nowSec);
+                _attempted.Remove(key);
+                keepPolling = true;
+                return false;
+            }
+            if (nowSec - prev.Since < _settleSeconds)
+            {
+                keepPolling = true;
+                return false;
+            }
+            if (_attempted.TryGetValue(key, out var last) && nowSec - last < 60)
+                return false;
+            return true;
+        }
+    }
+
+    private static List<FileInfo> SafeFiles(string folder)
+    {
+        try
+        {
+            return [.. new DirectoryInfo(folder).EnumerateFiles()
+                .Where(f => !f.Name.StartsWith('.') && Files.Suffix(f.Name).ToLowerInvariant() is not (".tmp" or ".part" or ".crdownload" or ".opdownload" or ".partial"))];
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+            return [];
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        lock (_gate)
+        {
+            _timer?.Dispose();
+            _timer = null;
+            foreach (var watcher in _watchers)
+                watcher.Dispose();
+            _watchers.Clear();
+        }
+    }
+}

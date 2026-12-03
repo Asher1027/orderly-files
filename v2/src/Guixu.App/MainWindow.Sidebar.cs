@@ -200,7 +200,23 @@ public sealed partial class MainWindow
             var favorite = _favorites[i];
             var (name, glyph) = FavoritePresentation(favorite.Path);
             var selected = _page.Length == 0 && _folder.Length > 0 && Same(_folder, favorite.Path);
-            var trailing = favorite.Missing ? _ui.Caption("已失效", p.Warning) : null;
+            UIElement? trailing = favorite.Missing ? _ui.Caption("已失效", p.Warning) : null;
+            if (!favorite.Missing && name == "下载")
+            {
+                // 侧栏“下载”旁的一键“整理”按钮（对照设计稿与规划）。
+                var quick = new Button
+                {
+                    Content = Ui.H(3, _ui.Icon(Glyph.Wand, 11, p.Accent), _ui.Text("整理", 11, p.Accent)),
+                    Background = Ui.Brush(Ui.Tint(p.Accent, 0x20)),
+                    BorderThickness = new Thickness(0),
+                    CornerRadius = RadiusSmall,
+                    Padding = new Thickness(6, 2, 6, 2),
+                    MinHeight = 22,
+                };
+                ToolTipService.SetToolTip(quick, "一键按分流规则整理下载文件夹");
+                quick.Click += async (_, _) => await OneClickOrganizeDownloadsAsync();
+                trailing = quick;
+            }
             var item = _ui.SidebarItem(glyph, name, selected, iconColor: favorite.Missing ? p.TextTertiary : (Color?)null, trailing: trailing);
             if (favorite.Missing)
                 item.Opacity = 0.65;
@@ -307,9 +323,51 @@ public sealed partial class MainWindow
             }
         }
 
+        var pending = _autoStatus?.PendingSuggestions ?? 0;
+        var autoItem = Clickable(
+            _ui.SidebarItem(Glyph.Automation, "自动化", _page == "automation", badge: pending > 0 ? pending.ToString() : null),
+            () => ShowPageAsync("automation"));
+        ToolTipService.SetToolTip(autoItem, "建议中心、下载监测与分流规则；也可把文件拖到这里按分流规则自动分类");
+        AttachAutoClassifyDropTarget(autoItem);
+        SidebarBottom.Children.Add(autoItem);
         SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.History, "时间线", _page == "timeline"), () => ShowPageAsync("timeline")));
         var recycleSize = _recycleBytes > 0 ? _ui.Caption(Format.Size(_recycleBytes)) : null;
         SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.Recycle, "回收区", _page == "recycle", trailing: recycleSize), () => ShowPageAsync("recycle")));
+        SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.Settings, "设置", _page == "settings"), () => ShowPageAsync("settings")));
+    }
+
+    private void AttachAutoClassifyDropTarget(FrameworkElement element)
+    {
+        element.AllowDrop = true;
+        element.DragOver += (_, e) =>
+        {
+            if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+                return;
+            e.AcceptedOperation = DataPackageOperation.Move;
+            e.DragUIOverride.Caption = "按分流规则自动分类";
+            e.DragUIOverride.IsCaptionVisible = true;
+        };
+        element.Drop += async (_, e) =>
+        {
+            if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+                return;
+            List<string> paths = [];
+            var deferral = e.GetDeferral();
+            try
+            {
+                paths = [.. (await e.DataView.GetStorageItemsAsync()).Select(item => item.Path).Where(path => path.Length > 0)];
+            }
+            catch (Exception)
+            {
+            }
+            finally
+            {
+                e.AcceptedOperation = DataPackageOperation.Copy;
+                deferral.Complete();
+            }
+            if (paths.Count > 0)
+                await HandleDropAutoClassifyAsync(paths);
+        };
     }
 
     private void RenderTreeChildren(string parent, int depth)

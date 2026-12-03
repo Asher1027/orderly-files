@@ -294,6 +294,124 @@ public sealed partial class MainWindow
             return _tabs.Count == 1 && Same(_folder, root) ? null : $"关闭标签页后数量 {_tabs.Count}";
         });
 
+        var stage2LibDir = Path.Combine(Path.GetDirectoryName(root)!, "办公票据库");
+        var stage2DlDir = Path.Combine(Path.GetDirectoryName(root)!, "模拟下载");
+        Directory.CreateDirectory(stage2LibDir);
+        Directory.CreateDirectory(stage2DlDir);
+        string? stage2LibId = null;
+
+        await Step("托管库模板、下载来源识别与规则试运行", async () =>
+        {
+            var (libs, err) = await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.CreateLibrary,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.CreateLibraryRequest { Name = "办公票据", Path = stage2LibDir, Template = "办公票据" }, Guixu.Ipc.IpcJson.Default.CreateLibraryRequest),
+                Guixu.Ipc.IpcJson.Default.LibrariesReply);
+            if (libs is null || libs.Libraries.Count == 0)
+                return $"创建模板托管库失败：{err}";
+            stage2LibId = libs.Libraries[0].Id;
+            await LoadLibrariesAsync();
+
+            var invoice = Path.Combine(stage2DlDir, "增值税发票_1203.pdf");
+            File.WriteAllText(invoice, "pdf");
+            Guixu.Core.ZoneIdentifier.Write(invoice, "https://mail.example.com/invoice.pdf");
+            File.WriteAllText(Path.Combine(stage2DlDir, "setup.exe"), "exe");
+
+            // 检查预览面板能显示 Zone.Identifier 下载来源域名。
+            await NavigateAsync(new Location(stage2DlDir, null));
+            SelectPaths([invoice]);
+            var previewText = string.Join("\n", Texts(PreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!previewText.Contains("mail.example.com"))
+                return $"预览面板未显示下载来源：{previewText}";
+            await NavigateAsync(new Location(root, null));
+
+            // 配置分流规则并试运行（只读不移动文件）。
+            await LoadAutomationStatusAsync();
+            var settings = _autoStatus!.Settings;
+            settings.DownloadFolder = stage2DlDir;
+            settings.DispatchRules.Insert(0, new Guixu.Ipc.DispatchRuleDto
+            {
+                Id = "s2-inv", Name = "票据合同归入办公库", Condition = "关键词=发票,合同", TargetLibraryId = stage2LibId, Action = "auto", Enabled = true,
+            });
+            await SaveAutomationSettingsAsync(settings);
+
+            var (sim, simErr) = await _agent.CallAsync(Guixu.Ipc.AutomationMethods.Simulate,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.SimulateRequest { Folder = stage2DlDir }, Guixu.Ipc.IpcJson.Default.SimulateRequest),
+                Guixu.Ipc.IpcJson.Default.SimulateReply);
+            if (sim is null || sim.Rows.Count != 2)
+                return $"试运行结果异常：{simErr} / {sim?.Rows.Count}";
+            return File.Exists(invoice) ? null : "试运行移动了原文件";
+        });
+
+        await Step("下载监测进入建议中心、接受归位、撤销后防重复扫描", async () =>
+        {
+            var settings = _autoStatus!.Settings;
+            settings.DownloadWatchEnabled = true;
+            settings.DownloadMode = "suggest";
+            await SaveAutomationSettingsAsync(settings);
+
+            var suggested = false;
+            for (var waited = 0; waited < 4000; waited += 100)
+            {
+                var (poll, _) = await _agent.CallAsync(Guixu.Ipc.SuggestionMethods.List, null, Guixu.Ipc.IpcJson.Default.SuggestionsReply);
+                if (poll is { Items.Count: > 0 })
+                {
+                    suggested = true;
+                    break;
+                }
+                await Task.Delay(100);
+            }
+            if (!suggested)
+                return "下载监测未在稳定期后生成建议";
+
+            _autoTab = "suggestions";
+            await ShowPageAsync("automation");
+            await NextFrame();
+            await Task.Delay(200);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".automation.png"));
+            var autoText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!autoText.Contains("增值税发票_1203.pdf") || !autoText.Contains("办公票据 › 发票"))
+                return $"建议中心显示异常：{autoText[..Math.Min(300, autoText.Length)]}";
+
+            var (listReply, _) = await _agent.CallAsync(Guixu.Ipc.SuggestionMethods.List, null, Guixu.Ipc.IpcJson.Default.SuggestionsReply);
+            await AcceptSuggestionsAsync([listReply!.Items[0].Id]);
+            var targetFile = Path.Combine(stage2LibDir, "发票", "增值税发票_1203.pdf");
+            if (!File.Exists(targetFile))
+                return "接受建议后文件没有移入目标库子文件夹";
+
+            // 撤销后回到模拟下载目录，且排除清单阻止再次进入建议。
+            await UndoAsync();
+            await Task.Delay(700);
+            var (afterUndo, _) = await _agent.CallAsync(Guixu.Ipc.SuggestionMethods.List, null, Guixu.Ipc.IpcJson.Default.SuggestionsReply);
+            ClosePage();
+            return File.Exists(Path.Combine(stage2DlDir, "增值税发票_1203.pdf")) && afterUndo is { Items.Count: 0 }
+                ? null : $"撤销后文件或建议异常：{afterUndo?.Items.Count}";
+        });
+
+        await Step("一键整理下载、时间线自动来源标签与设置页", async () =>
+        {
+            var contract = Path.Combine(stage2DlDir, "年度采购合同.pdf");
+            File.WriteAllText(contract, "contract");
+            await OneClickOrganizeDownloadsAsync();
+            var movedContract = Path.Combine(stage2LibDir, "合同", "年度采购合同.pdf");
+            if (!File.Exists(movedContract))
+                return "一键整理下载未将合同移入 办公票据\\合同";
+
+            _timelineFilter = "auto";
+            await ShowPageAsync("timeline");
+            var timelineText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            _timelineFilter = "all";
+            if (!timelineText.Contains("自动 · 一键整理下载"))
+                return $"时间线缺少自动来源标记：{timelineText[..Math.Min(300, timelineText.Length)]}";
+
+            await ShowPageAsync("settings");
+            await NextFrame();
+            await Task.Delay(200);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".settings.png"));
+            var settingsText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            ClosePage();
+            return settingsText.Contains("后台常驻与系统通知") && settingsText.Contains("全局快速搜索索引")
+                ? null : "设置页渲染不完整";
+        });
+
         // 截图：主窗口、时间线和回收区各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。
         await Step("截图", async () =>
         {

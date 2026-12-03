@@ -45,11 +45,11 @@ public sealed partial class MainWindow
     private static List<string> Done(OpReply? reply) =>
         reply is null ? [] : [.. reply.Items.Where(item => item.Status == OpStatus.Done && item.Target.Length > 0).Select(item => item.Target)];
 
-    private async Task UndoAsync(string? taskId = null)
+    private async Task UndoAsync(string? taskId = null, int? itemIndex = null)
     {
         EndRename();
         ShowToast("正在撤销…", busy: true);
-        var (reply, error) = await _agent.OperateAsync(OpMethods.Undo, new OpRequest { TaskId = taskId });
+        var (reply, error) = await _agent.OperateAsync(OpMethods.Undo, new OpRequest { TaskId = taskId, ItemIndex = itemIndex });
         if (reply is null)
         {
             ShowToast(error ?? "撤销没有完成。", warning: true);
@@ -59,6 +59,7 @@ public sealed partial class MainWindow
         await RefreshAsync();
         await UpdateRecycleSizeAsync();
         await LoadTagSummaryAsync();
+        await LoadAutomationStatusAsync();
         if (_page.Length > 0)
             await ShowPageAsync(_page);
     }
@@ -534,6 +535,7 @@ public sealed partial class MainWindow
                 }
             }
             Add("整理到…", Glyph.Wand, () => OpenOrganizeToTargetAsync(paths));
+            Add("按分流规则自动分类", Glyph.Automation, () => HandleDropAutoClassifyAsync(paths));
             Add("编辑标签…", Glyph.Tag, () => EditTagsDialogAsync(paths));
             Add("在资源管理器中显示", Glyph.Folder, () =>
             {

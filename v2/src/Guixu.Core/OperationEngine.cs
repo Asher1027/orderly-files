@@ -75,6 +75,8 @@ public sealed class OperationEngine
     public RecycleArea Recycle { get; }
     /// <summary>新建文件时使用的模板文件夹：按扩展名找同名模板，没有时建空文件。</summary>
     public string TemplatesFolder { get; }
+    /// <summary>撤销恢复回原位置的路径通知：供自动监测把被用户撤回的文件加入排除清单，避免再次自动移走。</summary>
+    public Action<IReadOnlyList<string>>? OnUndone { get; set; }
 
     /// <param name="dataDirectory">数据目录：操作日志、回收区清单和模板都在这里。</param>
     /// <param name="recycleLocator">回收区位置；不给时用每个磁盘根目录（测试时换成临时目录）。</param>
@@ -163,12 +165,13 @@ public sealed class OperationEngine
         Transfer(OpKind.Copy, paths, destination, collision, progress, control, phase);
 
     /// <summary>
-    /// 执行一份确认过的整理预览（原位整理或整理到目标库）。走同一套操作日志和撤销通道，
+    /// 执行一份确认过的整理预览（原位整理、整理到目标库，或分流规则跨多个目标库）。走同一套操作日志和撤销通道，
     /// 预览之后源文件有变动则跳过该项，目标位置出现同名文件时不覆盖而是自动编号。
     /// </summary>
-    public TaskRecord Organize(OrganizePlan plan, Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null)
+    public TaskRecord Organize(OrganizePlan plan, Action<int, int, string>? progress = null, TaskControl? control = null,
+        PhaseCallback? phase = null, string? origin = null)
     {
-        var root = Path.GetFullPath(plan.Root);
+        var root = string.IsNullOrWhiteSpace(plan.Root) ? "" : Path.GetFullPath(plan.Root);
         var reserved = new HashSet<string>();
         var items = new List<TaskItem>();
         foreach (var row in plan.Rows)
@@ -192,7 +195,10 @@ public sealed class OperationEngine
                 Skip(item, "链接未处理。");
                 continue;
             }
-            Paths.Validate(root, target);
+            if (root.Length > 0)
+                Paths.Validate(root, target);
+            else if (!Path.IsPathFullyQualified(target))
+                throw new GuixuException($"目标路径无效：{target}");
             if (Paths.Same(source, target))
             {
                 Skip(item, "已经在目标位置。");
@@ -220,7 +226,7 @@ public sealed class OperationEngine
             if (Files.Exists(item.Target))
                 throw Errors.Exists(item.Target);
             MoveEntry(record, index, item.Source, item.Target, phase);
-        }, progress, control);
+        }, progress, control, origin);
     }
 
     /// <summary>删除到回收区：移进同盘的回收区文件夹，按原位置记录，可以撤销或在回收区里找回。</summary>
@@ -379,42 +385,51 @@ public sealed class OperationEngine
     }
 
     /// <summary>
-    /// 撤销一条操作记录里已完成的各项，按相反顺序。某一项的现状与记录对不上时（被改过、原位置被占用）
-    /// 保留现状并说明原因，其余照常撤销。
+    /// 撤销一条操作记录里已完成的各项（按相反顺序），或只撤销指定下标的一项（<paramref name="itemIndex"/>）。
+    /// 某一项的现状与记录对不上时保留现状并说明原因，其余照常撤销。
     /// </summary>
-    public UndoResult Undo(TaskRecord record)
+    public UndoResult Undo(TaskRecord record, int? itemIndex = null)
     {
         if (record.Kind == OpKind.Purge)
             return new UndoResult(0, ["彻底删除无法撤销。"]);
         if (record.Kind == OpKind.Expire)
             return new UndoResult(0, ["到期转出的项目在 Windows 回收站里，请从那里还原。"]);
-        using var guard = new ProcessLock(_lockPath);
         var restored = 0;
         var errors = new List<string>();
-        for (var index = record.Items.Count - 1; index >= 0; index--)
+        var restoredPaths = new List<string>();
+        using (new ProcessLock(_lockPath))
         {
-            var item = record.Items[index];
-            if (item.Status != OpStatus.Done)
-                continue;
-            try
+            for (var index = record.Items.Count - 1; index >= 0; index--)
             {
-                UndoItem(record, index, item);
-                item.Status = ItemStatus.Undone;
-                restored++;
+                if (itemIndex is not null && index != itemIndex.Value)
+                    continue;
+                var item = record.Items[index];
+                if (item.Status != OpStatus.Done)
+                    continue;
+                try
+                {
+                    var backPath = UndoItem(record, index, item);
+                    item.Status = ItemStatus.Undone;
+                    restored++;
+                    if (!string.IsNullOrEmpty(backPath))
+                        restoredPaths.Add(backPath);
+                }
+                catch (Exception exception) when (Errors.IsExpected(exception))
+                {
+                    item.Error = Errors.Text(exception);
+                    errors.Add($"{DisplayName(item)}：{item.Error}");
+                }
+                Store.Save(record, index);
             }
-            catch (Exception exception) when (Errors.IsExpected(exception))
-            {
-                item.Error = Errors.Text(exception);
-                errors.Add($"{DisplayName(item)}：{item.Error}");
-            }
-            Store.Save(record, index);
+            record.Status = StatusOf(record);
+            Store.Save(record);
         }
-        record.Status = StatusOf(record);
-        Store.Save(record);
+        if (restoredPaths.Count > 0)
+            OnUndone?.Invoke(restoredPaths);
         return new UndoResult(restored, errors);
     }
 
-    private void UndoItem(TaskRecord record, int index, TaskItem item)
+    private string? UndoItem(TaskRecord record, int index, TaskItem item)
     {
         switch (item.Op)
         {
@@ -428,7 +443,7 @@ public sealed class OperationEngine
                 Directory.CreateDirectory(Path.GetDirectoryName(item.Source)!);
                 MoveEntry(record, index, item.Target, item.Source, null);
                 item.RestoredSignature = Files.Signature(item.Source);
-                break;
+                return item.Source;
             case OpKind.Copy:
                 if (!Files.Exists(item.Target))
                     throw new GuixuException("副本已不在原处。");
@@ -436,21 +451,21 @@ public sealed class OperationEngine
                     throw new GuixuException("副本已被修改，保留现状。");
                 // 撤销复制不直接删副本，而是放进回收区，万一撤错了还能找回。
                 item.RecycleId = RecycleEntryFor(record, index, item.Target).Id;
-                break;
+                return null;
             case OpKind.NewFolder:
                 if (!Directory.Exists(item.Target))
                     throw new GuixuException("文件夹已不在原处。");
                 if (Directory.EnumerateFileSystemEntries(item.Target).Any())
                     throw new GuixuException("文件夹里已有内容，保留。");
                 Directory.Delete(item.Target);
-                break;
+                return null;
             case OpKind.NewFile:
                 if (!File.Exists(item.Target))
                     throw new GuixuException("文件已不在原处。");
                 if (!SameEntry(item.Target, item.TargetSignature, false))
                     throw new GuixuException("文件已被修改，保留。");
                 _ops.Delete(item.Target);
-                break;
+                return null;
             case OpKind.Delete:
                 var entry = Recycle.Get(item.RecycleId ?? "") ?? throw new GuixuException("回收区里已经没有这一项。");
                 var back = Files.FreeTarget(Path.GetDirectoryName(item.Source)!, Path.GetFileName(item.Source), new HashSet<string>(), out var renamed);
@@ -460,7 +475,7 @@ public sealed class OperationEngine
                 item.RestoredSignature = Files.Signature(back);
                 if (renamed)
                     item.Error = $"原位置已被占用，已恢复为“{Path.GetFileName(back)}”。";
-                break;
+                return back;
             case OpKind.Restore:
                 if (!Files.Exists(item.Target))
                     throw new GuixuException("已不在恢复后的位置。");
@@ -468,7 +483,7 @@ public sealed class OperationEngine
                     throw new GuixuException("恢复之后已被修改，保留现状。");
                 // 放回原来的回收区条目：当初那次删除又可以撤销了，Ctrl+Z 一步步退回去的结果和直觉一致。
                 item.RecycleId = RecycleEntryFor(record, index, item.Target, item.RecycleId).Id;
-                break;
+                return null;
             case OpKind.SystemBin:
                 throw new GuixuException("已在 Windows 回收站里，请从那里还原。");
             default:
@@ -519,7 +534,7 @@ public sealed class OperationEngine
     private delegate void Perform(TaskRecord record, int index, TaskItem item);
 
     private TaskRecord Run(string kind, string root, List<TaskItem> items, Perform perform,
-        Action<int, int, string>? progress = null, TaskControl? control = null)
+        Action<int, int, string>? progress = null, TaskControl? control = null, string? origin = null)
     {
         using var guard = new ProcessLock(_lockPath);
         var record = new TaskRecord
@@ -528,6 +543,7 @@ public sealed class OperationEngine
             Time = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"),
             Root = root,
             Kind = kind,
+            Origin = origin,
             Status = "running",
             Items = items,
         };

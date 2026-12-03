@@ -82,7 +82,8 @@ public static class OpMethods
     public const string RecyclePurge = "recycle.purge";
 
     public static bool IsMutation(string method) =>
-        method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge or OrganizeMethods.Apply;
+        method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge
+            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or SuggestionMethods.Accept;
 }
 
 /// <summary>标签：查看和修改文件和文件夹的标签。改动只由后台服务写入。</summary>
@@ -97,13 +98,38 @@ public static class TagMethods
     public const string Delete = "tags.delete";
 }
 
-/// <summary>指定目标整理与原位整理：预览、确认执行，以及托管库列表。</summary>
+/// <summary>指定目标整理与原位整理：预览、确认执行，以及托管库增删改查。</summary>
 public static class OrganizeMethods
 {
     public const string Libraries = "organize.libraries";
     public const string CreateLibrary = "organize.createLibrary";
+    public const string SaveLibrary = "organize.saveLibrary";
+    public const string DeleteLibrary = "organize.deleteLibrary";
     public const string Preview = "organize.preview";
     public const string Apply = "organize.apply";
+}
+
+/// <summary>自动化、分流规则、目录监测与规则试运行。</summary>
+public static class AutomationMethods
+{
+    public const string Status = "automation.status";
+    public const string SaveSettings = "automation.saveSettings";
+    public const string Pause = "automation.pause";
+    public const string SaveWatch = "automation.saveWatch";
+    public const string DeleteWatch = "automation.deleteWatch";
+    public const string OrganizeDownloads = "automation.organizeDownloads";
+    public const string Simulate = "automation.simulate";
+    public const string ImportLegacy = "automation.importLegacy";
+}
+
+/// <summary>建议中心：列表、接受（可改目标）、忽略、生成规则。</summary>
+public static class SuggestionMethods
+{
+    public const string List = "suggestions.list";
+    public const string Accept = "suggestions.accept";
+    public const string Ignore = "suggestions.ignore";
+    public const string CreateRule = "suggestions.createRule";
+    public const string DismissHabit = "suggestions.dismissHabit";
 }
 
 /// <summary>界面会话状态（多标签页恢复）。</summary>
@@ -153,6 +179,12 @@ public sealed class TagItemsReply
     [JsonPropertyName("items")] public List<TaggedItemDto> Items { get; set; } = [];
 }
 
+public sealed class RuleDto
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("match")] public string Match { get; set; } = "";
+}
+
 public sealed class LibraryDto
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
@@ -160,7 +192,9 @@ public sealed class LibraryDto
     [JsonPropertyName("path")] public string Path { get; set; } = "";
     [JsonPropertyName("standard")] public string Standard { get; set; } = "";
     [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
+    [JsonPropertyName("hosting")] public string Hosting { get; set; } = "index_only";
     [JsonPropertyName("rules")] public int Rules { get; set; }
+    [JsonPropertyName("ruleItems")] public List<RuleDto> RuleItems { get; set; } = [];
 }
 
 public sealed class LibrariesReply
@@ -170,10 +204,14 @@ public sealed class LibrariesReply
 
 public sealed class CreateLibraryRequest
 {
+    [JsonPropertyName("id")] public string? Id { get; set; }
     [JsonPropertyName("name")] public string? Name { get; set; }
     [JsonPropertyName("path")] public string? Path { get; set; }
     [JsonPropertyName("standard")] public string? Standard { get; set; }
+    [JsonPropertyName("fallback")] public string? Fallback { get; set; }
+    [JsonPropertyName("hosting")] public string? Hosting { get; set; }
     [JsonPropertyName("template")] public string? Template { get; set; }
+    [JsonPropertyName("rules")] public List<RuleDto>? Rules { get; set; }
 }
 
 public sealed class OrganizePreviewRequest
@@ -219,7 +257,141 @@ public sealed class OrganizePreviewReply
 public sealed class OrganizeApplyRequest
 {
     [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("origin")] public string? Origin { get; set; }
     [JsonPropertyName("rows")] public List<OrganizeRowDto> Rows { get; set; } = [];
+}
+
+public sealed class DispatchRuleDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("condition")] public string Condition { get; set; } = "";
+    [JsonPropertyName("targetLibraryId")] public string TargetLibraryId { get; set; } = "@inplace";
+    [JsonPropertyName("action")] public string Action { get; set; } = "suggest";
+    [JsonPropertyName("delayMinutes")] public int DelayMinutes { get; set; } = 30;
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
+}
+
+public sealed class AutomationSettingsDto
+{
+    [JsonPropertyName("downloadWatchEnabled")] public bool DownloadWatchEnabled { get; set; }
+    [JsonPropertyName("downloadFolder")] public string DownloadFolder { get; set; } = "";
+    [JsonPropertyName("downloadMode")] public string DownloadMode { get; set; } = "suggest";
+    [JsonPropertyName("directDropAuto")] public bool DirectDropAuto { get; set; }
+    [JsonPropertyName("closeToTray")] public bool CloseToTray { get; set; } = true;
+    [JsonPropertyName("closePromptShown")] public bool ClosePromptShown { get; set; }
+    [JsonPropertyName("autoStart")] public bool AutoStart { get; set; }
+    [JsonPropertyName("notificationsEnabled")] public bool NotificationsEnabled { get; set; } = true;
+    [JsonPropertyName("doNotDisturb")] public bool DoNotDisturb { get; set; }
+    [JsonPropertyName("pausedUntilUtc")] public string? PausedUntilUtc { get; set; }
+    [JsonPropertyName("dispatchRules")] public List<DispatchRuleDto> DispatchRules { get; set; } = [];
+}
+
+public sealed class WatchDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("profileId")] public string ProfileId { get; set; } = "";
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
+    [JsonPropertyName("newOnly")] public bool NewOnly { get; set; } = true;
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "suggest";
+}
+
+public sealed class DelayedFileDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("targetLabel")] public string TargetLabel { get; set; } = "";
+    [JsonPropertyName("remainingMinutes")] public int RemainingMinutes { get; set; }
+}
+
+public sealed class AutomationStatusReply
+{
+    [JsonPropertyName("settings")] public AutomationSettingsDto Settings { get; set; } = new();
+    [JsonPropertyName("pendingSuggestions")] public int PendingSuggestions { get; set; }
+    [JsonPropertyName("paused")] public bool Paused { get; set; }
+    [JsonPropertyName("delayed")] public List<DelayedFileDto> Delayed { get; set; } = [];
+    [JsonPropertyName("watches")] public List<WatchDto> Watches { get; set; } = [];
+    [JsonPropertyName("templates")] public List<string> Templates { get; set; } = [];
+    [JsonPropertyName("legacyAvailable")] public bool LegacyAvailable { get; set; }
+    [JsonPropertyName("legacyPath")] public string? LegacyPath { get; set; }
+}
+
+public sealed class PauseRequest
+{
+    /// <summary>正数为暂停分钟数，0 为恢复，-1 为暂停直到手动恢复。</summary>
+    [JsonPropertyName("minutes")] public int Minutes { get; set; }
+}
+
+public sealed class SimulateRequest
+{
+    [JsonPropertyName("folder")] public string Folder { get; set; } = "";
+    [JsonPropertyName("profileId")] public string? ProfileId { get; set; }
+}
+
+public sealed class SimulationRowDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("matchedRule")] public string MatchedRule { get; set; } = "";
+    [JsonPropertyName("targetLabel")] public string TargetLabel { get; set; } = "";
+    [JsonPropertyName("targetPath")] public string TargetPath { get; set; } = "";
+    [JsonPropertyName("action")] public string Action { get; set; } = "";
+    [JsonPropertyName("delayMinutes")] public int DelayMinutes { get; set; }
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+}
+
+public sealed class SimulateReply
+{
+    [JsonPropertyName("rows")] public List<SimulationRowDto> Rows { get; set; } = [];
+}
+
+public sealed class SuggestionDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("origin")] public string Origin { get; set; } = "";
+    [JsonPropertyName("libraryId")] public string? LibraryId { get; set; }
+    [JsonPropertyName("targetLabel")] public string TargetLabel { get; set; } = "";
+    [JsonPropertyName("targetRoot")] public string TargetRoot { get; set; } = "";
+    [JsonPropertyName("targetPath")] public string TargetPath { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+    [JsonPropertyName("created")] public double Created { get; set; }
+}
+
+public sealed class HabitHintDto
+{
+    [JsonPropertyName("patternKey")] public string PatternKey { get; set; } = "";
+    [JsonPropertyName("keyword")] public string Keyword { get; set; } = "";
+    [JsonPropertyName("libraryId")] public string LibraryId { get; set; } = "";
+    [JsonPropertyName("libraryName")] public string LibraryName { get; set; } = "";
+    [JsonPropertyName("subfolder")] public string Subfolder { get; set; } = "";
+    [JsonPropertyName("count")] public int Count { get; set; }
+}
+
+public sealed class SuggestionsReply
+{
+    [JsonPropertyName("items")] public List<SuggestionDto> Items { get; set; } = [];
+    [JsonPropertyName("habit")] public HabitHintDto? Habit { get; set; }
+    [JsonPropertyName("counts")] public Dictionary<string, int> Counts { get; set; } = [];
+}
+
+public sealed class SuggestionActionRequest
+{
+    [JsonPropertyName("ids")] public List<string>? Ids { get; set; }
+    [JsonPropertyName("origin")] public string? Origin { get; set; }
+    [JsonPropertyName("customDestination")] public string? CustomDestination { get; set; }
+    [JsonPropertyName("patternKey")] public string? PatternKey { get; set; }
+    [JsonPropertyName("condition")] public string? Condition { get; set; }
+    [JsonPropertyName("ruleName")] public string? RuleName { get; set; }
+    [JsonPropertyName("targetLibraryId")] public string? TargetLibraryId { get; set; }
+}
+
+public sealed class LegacyImportReply
+{
+    [JsonPropertyName("profiles")] public int Profiles { get; set; }
+    [JsonPropertyName("watches")] public int Watches { get; set; }
+    [JsonPropertyName("tasks")] public int Tasks { get; set; }
+    [JsonPropertyName("tags")] public int Tags { get; set; }
 }
 
 public sealed class TabEntryDto
@@ -280,6 +452,7 @@ public sealed class OpRequest
     [JsonPropertyName("name")] public string? Name { get; set; }
     [JsonPropertyName("ids")] public List<string>? Ids { get; set; }
     [JsonPropertyName("taskId")] public string? TaskId { get; set; }
+    [JsonPropertyName("itemIndex")] public int? ItemIndex { get; set; }
     [JsonPropertyName("collision")] public string? Collision { get; set; }
     [JsonPropertyName("text")] public string? Text { get; set; }
 }
@@ -310,9 +483,11 @@ public sealed class OpHistoryEntry
     [JsonPropertyName("taskId")] public string TaskId { get; set; } = "";
     [JsonPropertyName("time")] public string Time { get; set; } = "";
     [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("origin")] public string? Origin { get; set; }
     [JsonPropertyName("status")] public string Status { get; set; } = "";
     [JsonPropertyName("message")] public string Message { get; set; } = "";
     [JsonPropertyName("undoable")] public bool Undoable { get; set; }
+    [JsonPropertyName("items")] public List<OpItemDto> Items { get; set; } = [];
 }
 
 public sealed class RecycleEntryDto
@@ -416,6 +591,15 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(OrganizePreviewReply))]
 [JsonSerializable(typeof(OrganizeApplyRequest))]
 [JsonSerializable(typeof(TabStateDto))]
+[JsonSerializable(typeof(AutomationSettingsDto))]
+[JsonSerializable(typeof(AutomationStatusReply))]
+[JsonSerializable(typeof(WatchDto))]
+[JsonSerializable(typeof(PauseRequest))]
+[JsonSerializable(typeof(SimulateRequest))]
+[JsonSerializable(typeof(SimulateReply))]
+[JsonSerializable(typeof(SuggestionsReply))]
+[JsonSerializable(typeof(SuggestionActionRequest))]
+[JsonSerializable(typeof(LegacyImportReply))]
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 public sealed partial class IpcJson : JsonSerializerContext
 {
