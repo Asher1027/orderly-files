@@ -1,5 +1,10 @@
 #define MyAppName "归序"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+#define MyAppVersion "1.4.0"
+#endif
+#ifndef ReleaseRoot
+#define ReleaseRoot "release\v" + MyAppVersion
+#endif
 #define MyAppExe "归序.exe"
 
 [Setup]
@@ -17,8 +22,8 @@ MinVersion=10.0
 WizardStyle=modern
 SetupIconFile=assets\guixu.ico
 UninstallDisplayIcon={app}\{#MyAppExe}
-OutputDir=release
-OutputBaseFilename=归序-Setup-v1.0.0
+OutputDir={#ReleaseRoot}
+OutputBaseFilename=归序-Setup-v{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
@@ -30,7 +35,7 @@ Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："; Flags: unchecked
 
 [Files]
-Source: "release\归序-便携版\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ReleaseRoot}\归序-便携版\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\归序"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"

@@ -4,6 +4,7 @@ import os
 import sys
 import queue
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -12,6 +13,12 @@ from tkinterdnd2 import TkinterDnD
 from modern import AnimatedButton, AnimatedTabs, RoundedPanel
 
 from core import Organizer, plan
+from task_control import TaskControl, ProcessLock
+from version import APP_VERSION
+from catalog import Catalog
+
+TASK_LABELS = {'running': '处理中', 'interrupted': '待检查', 'needs_attention': '需核对',
+               'cancelled': '已取消', 'partial': '部分完成', 'failed': '失败', 'undone': '已撤销', 'completed': '已完成'}
 
 BG, WHITE, INK, MUTED, ACCENT = '#f5f5f7', '#ffffff', '#25272b', '#858b95', '#292c32'
 
@@ -33,6 +40,8 @@ def default_data_dir():
 
 class App(TkinterDnD.Tk):
     def __init__(self, data_dir=None):
+        actual_data_dir = Path(data_dir) if data_dir else default_data_dir()
+        self.instance_lock = ProcessLock(actual_data_dir / 'app.lock').acquire()
         if os.name == 'nt':
             import ctypes
             try:
@@ -51,11 +60,14 @@ class App(TkinterDnD.Tk):
         self.geometry(f'{width}x{height}+40+40')
         self.minsize(min(round(1080 * self.ui_scale), width), min(round(780 * self.ui_scale), height))
         self.configure(bg=BG)
-        self.data_dir = Path(data_dir) if data_dir else default_data_dir()
+        self.data_dir = actual_data_dir
         self.engine = Organizer(self.data_dir / 'history')
+        self.catalog = Catalog(self.data_dir / 'catalog.sqlite3')
         self.preview = None
         self.busy = False
         self.events = queue.Queue()
+        self.task_control = None
+        self._phase_time = 0
         self.last_record = None
         self.folder = tk.StringVar()
         self.mode = tk.StringVar(value='按文件类型')
@@ -69,6 +81,7 @@ class App(TkinterDnD.Tk):
             value.trace_add('write', self.invalidate)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self._poll_timer=self.after(100, self.poll)
+        self._startup_timer=self.after(250, self.startup_checks)
 
     def style_ui(self):
         import tkinter.font as tkfont
@@ -102,15 +115,21 @@ class App(TkinterDnD.Tk):
             mark.create_image(22,22,image=self.header_icon)
             mark.pack(side='left',padx=(0,10))
         self.label(header, '归序', 19, bold=True).pack(side='left')
+        self.label(header, 'v'+APP_VERSION, 9, MUTED).pack(side='left',padx=(10,0))
         self.button(header, '操作记录 / 撤销', self.show_history).pack(side='right')
         self.result_btn=self.button(header,'查看上次结果',lambda:self.show_record_details(self.last_record))
         self.result_btn.pack(side='right',padx=(0,8))
         self.result_btn.configure(state='disabled')
         self.progress_frame=tk.Frame(self,bg=BG,padx=26)
         self.progress_text=self.label(self.progress_frame,'',9,MUTED)
+        self.progress_text.configure(wraplength=round(420*self.ui_scale))
         self.progress_text.pack(side='left',padx=(0,12))
         self.progress_bar=ttk.Progressbar(self.progress_frame,mode='determinate',maximum=100)
         self.progress_bar.pack(side='left',fill='x',expand=True)
+        self.cancel_btn=self.button(self.progress_frame, '取消任务', self.cancel_task)
+        self.cancel_btn.pack(side='right',padx=(8,0))
+        self.pause_btn=self.button(self.progress_frame, '暂停', self.pause_task)
+        self.pause_btn.pack(side='right',padx=(8,0))
         self.tabs = AnimatedTabs(self)
         self.tabs.pack(fill='both', expand=True, padx=24, pady=(18, 20))
         managed_page = tk.Frame(self.tabs, bg=BG)
@@ -171,12 +190,14 @@ class App(TkinterDnD.Tk):
         self.preview_btn.pack(side='left')
         self.remove_btn = self.button(footer, '排除选中', self.exclude)
         self.remove_btn.pack(side='left', padx=8)
+        self.button(footer, '查看跳过项', lambda: self.show_skipped(self.preview)).pack(side='left')
         self.run_btn = self.button(footer, '确认整理', self.execute, True)
         self.run_btn.pack(side='right')
         self.run_btn.configure(state='disabled')
         tk.Label(main, textvariable=self.status, bg=BG, fg=MUTED, anchor='w', wraplength=790).pack(fill='x', pady=(12, 0))
         from management_ui import Management
         self.management = Management(self, managed_page)
+        self.catalog.sync_libraries(self.management.registry.profiles)
 
     def invalidate(self, *_):
         self.preview = None
@@ -191,10 +212,19 @@ class App(TkinterDnD.Tk):
             self.folder.set(folder)
             self.scan()
 
-    def worker(self, task, done):
+    def worker(self, task, done, controllable=False, quiet=False):
         if self.busy:
             return
         self.busy = True
+        self.task_control = TaskControl() if controllable else None
+        self._quiet_task = quiet
+        self._phase_time = 0
+        self.progress_frame.pack(fill='x',before=self.tabs)
+        self.progress_text.configure(text='正在处理…')
+        self.progress_bar.configure(mode='indeterminate',value=0)
+        self.progress_bar.start(12)
+        self.pause_btn.configure(text='暂停',state='normal' if controllable else 'disabled')
+        self.cancel_btn.configure(state='normal' if controllable else 'disabled')
         self.management.set_busy(True)
         for widget in (self.preview_btn, self.run_btn, self.browse_btn, self.remove_btn, self.entry, self.filter_entry, self.combo):
             widget.configure(state='disabled')
@@ -204,6 +234,39 @@ class App(TkinterDnD.Tk):
             except Exception as exc:
                 self.events.put((done, None, str(exc)))
         threading.Thread(target=run, daemon=True).start()
+
+    def run_plan(self, preview, kind='迁移'):
+        self.catalog.sync_libraries(self.management.registry.profiles)
+        self.catalog.annotate_plan(preview)
+        record = self.engine.execute(preview, self.progress_for(kind), self.task_control, self.report_phase)
+        self.catalog.apply_record(record)
+        return record
+
+    def pause_task(self):
+        if not self.task_control:
+            return
+        if self.task_control.paused:
+            self.task_control.resume()
+            self.pause_btn.configure(text='暂停')
+            self.progress_text.configure(text='继续处理…')
+        else:
+            self.task_control.pause()
+            self.pause_btn.configure(text='继续')
+            self.progress_text.configure(text='暂停已请求；当前文件完成后暂停。')
+
+    def cancel_task(self):
+        if self.task_control:
+            self.management.pause_active_watch()
+            self.task_control.cancel()
+            self.pause_btn.configure(state='disabled')
+            self.cancel_btn.configure(state='disabled')
+            self.progress_text.configure(text='取消已请求；当前文件完成后停止，其余文件保留。')
+
+    def report_phase(self, stage, completed, total, name):
+        now = time.monotonic()
+        if now - self._phase_time >= .1 or completed == total:
+            self._phase_time = now
+            self.events.put(('phase', (stage, completed, total, name), None))
 
     def report_progress(self,kind,completed,total,name):
         if completed==0 or completed==total or completed%max(1,total//100)==0:
@@ -216,15 +279,33 @@ class App(TkinterDnD.Tk):
         try:
             while True:
                 done, result, error = self.events.get_nowait()
+                if done == 'watch_scan':
+                    self.management.watch_ready(result, error)
+                    continue
+                if done == 'watch_added':
+                    self.management.watch_added(result, error)
+                    continue
+                if done == 'phase':
+                    if self.busy and self.task_control and not self.task_control.cancelled and not self.task_control.paused:
+                        stage, completed, total, name = result
+                        self.progress_bar.stop()
+                        self.progress_bar.configure(mode='determinate',value=100*completed/max(1,total))
+                        self.progress_text.configure(text=f'{stage} · {size_text(completed)} / {size_text(total)} · {name}')
+                    continue
                 if done == 'progress':
                     kind,completed,total,name=result
                     if not self.progress_frame.winfo_manager():
                         self.progress_frame.pack(fill='x',before=self.tabs)
-                    self.progress_text.configure(text=f'{kind} {completed}/{total} · {name}')
-                    self.progress_bar.configure(value=100*completed/max(1,total))
+                    if not self.task_control or not (self.task_control.cancelled or self.task_control.paused):
+                        self.progress_text.configure(text=f'{kind} {completed}/{total} · {name}')
+                    self.progress_bar.stop()
+                    self.progress_bar.configure(mode='determinate',value=100*completed/max(1,total))
                     continue
                 self.busy = False
+                self.task_control = None
+                self.management.active_watch_id = None
                 self.management.set_busy(False)
+                self.progress_bar.stop()
                 self.progress_frame.pack_forget()
                 for widget in (self.preview_btn, self.browse_btn, self.remove_btn, self.entry, self.filter_entry):
                     widget.configure(state='normal')
@@ -233,13 +314,32 @@ class App(TkinterDnD.Tk):
                     self.invalidate()
                     self.status.set('操作未完成，请查看错误信息和操作记录。')
                     self.management.status.set('操作未完成：' + error)
-                    messagebox.showerror('操作未完成', error)
+                    if not self._quiet_task:
+                        messagebox.showerror('操作未完成', error, parent=self)
                 else:
                     done(result)
                 self.run_btn.configure(state='normal' if self.preview and self.preview['rows'] else 'disabled')
         except queue.Empty:
             pass
         self._poll_timer=self.after(100, self.poll)
+
+    def startup_checks(self):
+        warnings = [self.management.registry.warning, self.management.session_store.warning, self.management.watch_store.warning]
+        warnings.extend(self.engine.store.warnings)
+        if any(warnings):
+            messagebox.showwarning('数据读取提示', '\n'.join(w for w in warnings if w), parent=self)
+        if any(self.engine.task_status(r) == 'interrupted' for r in self.engine.history()):
+            self.check_interrupted()
+
+    def check_interrupted(self):
+        if not self.busy:
+            self.worker(self.engine.recover, self.recovery_completed)
+
+    def recovery_completed(self, records):
+        if records:
+            self.set_last_record(records[0])
+        self.status.set(f'已检查 {len(records)} 条未完成任务；请到操作记录查看结果。')
+        self.management.status.set(self.status.get())
 
     def scan(self):
         folder = self.folder.get().strip()
@@ -266,6 +366,7 @@ class App(TkinterDnD.Tk):
     def exclude(self):
         if self.preview and not self.busy:
             selected = {int(i) for i in self.tree.selection()}
+            self.preview.setdefault('skipped_items', []).extend({'source': r['source'], 'reason': '用户在预览中排除'} for i, r in enumerate(self.preview['rows']) if i in selected)
             self.preview['rows'] = [r for i, r in enumerate(self.preview['rows']) if i not in selected]
             self.preview['skipped'] += len(selected)
             self.render(self.preview)
@@ -274,20 +375,19 @@ class App(TkinterDnD.Tk):
         if self.preview and self.preview['rows'] and not self.busy:
             preview = self.preview
             self.status.set('正在整理，请保持窗口开启…')
-            self.worker(lambda: self.engine.execute(preview,self.progress_for('整理')), self.completed)
+            self.worker(lambda: self.run_plan(preview,'整理'), self.completed, controllable=True)
 
     def completed(self, record):
         self.set_last_record(record)
         self.invalidate()
         moved = sum(i['status'] == 'moved' for i in record['items'])
         errors = [f"{Path(i['source']).name}：{i['error']}" for i in record['items'] if i['status'] == 'failed']
-        self.status.set(f'整理完成：成功 {moved} 个，失败 {len(errors)} 个。可在「操作记录 / 撤销」中恢复。')
+        cancelled = sum(i['status'] == 'cancelled' for i in record['items'])
+        self.status.set(f'{TASK_LABELS.get(self.engine.task_status(record), "处理结束")}：成功 {moved} 个，失败 {len(errors)} 个，取消 {cancelled} 个。可查看结果或撤销。')
         if errors:
             messagebox.showwarning('部分文件未移动', '\n'.join(errors[:12]))
 
     def show_history(self):
-        if self.busy:
-            return
         win = tk.Toplevel(self)
         win.title('操作记录')
         width = min(round(980*self.ui_scale), self.winfo_screenwidth()-100)
@@ -304,8 +404,8 @@ class App(TkinterDnD.Tk):
         body.rowconfigure(0,weight=1)
         body.columnconfigure(0,weight=1)
         records = self.engine.history()
-        tree = ttk.Treeview(body, columns=('time', 'count', 'root'), show='headings',height=4)
-        for key, title, width in [('time', '整理时间', 180), ('count', '待恢复', 80), ('root', '目标文件夹', 510)]:
+        tree = ttk.Treeview(body, columns=('time', 'state', 'count', 'root'), show='headings',height=4)
+        for key, title, width in [('time', '整理时间', 165), ('state', '任务状态', 110), ('count', '待恢复', 80), ('root', '目标文件夹', 400)]:
             tree.heading(key, text=title)
             tree.column(key, width=width)
         tree.grid(row=0,column=0,sticky='nsew')
@@ -316,11 +416,12 @@ class App(TkinterDnD.Tk):
         tree.configure(yscrollcommand=vbar.set,xscrollcommand=hbar.set)
         for i, record in enumerate(records):
             count = sum(v['status'] in {'moved', 'pending'} for v in record['items'])
-            tree.insert('', 'end', iid=str(i), values=(record['time'].replace('T', ' '), count, record['root']))
+            state='处理中' if record['id']==self.engine.active_id else TASK_LABELS.get(self.engine.task_status(record), '')
+            tree.insert('', 'end', iid=str(i), values=(record['time'].replace('T', ' '), state, count, record['root']))
         footer_shell=RoundedPanel(win,padx=18,pady=12)
         footer_shell.grid(row=2,column=0,sticky='ew',padx=24,pady=(12,18))
         footer=footer_shell.content
-        self.label(footer, '选择一条记录，恢复文件原位置。', 9, MUTED).pack(side='left')
+        self.button(footer, '检查未完成', lambda: (win.destroy(), self.check_interrupted()) if not self.busy else None).pack(side='left')
         details_btn=self.button(footer,'查看明细',lambda:self.show_record_details(records[int(tree.selection()[0])]) if tree.selection() else None)
         details_btn.pack(side='right',padx=(0,8))
         def undo():
@@ -331,9 +432,10 @@ class App(TkinterDnD.Tk):
             self.invalidate()
             self.management.invalidate()
             self.status.set('正在恢复原位置…')
-            self.worker(lambda: self.engine.undo(record), self.undone)
+            self.start_undo(record)
         undo_btn=self.button(footer, '撤销选中的整理', undo, True)
         undo_btn.pack(side='right')
+        self.button(footer, '重试未处理', lambda: self.retry_record(records[int(tree.selection()[0])], window=win) if tree.selection() else None).pack(side='right',padx=(0,8))
         undo_btn.configure(state='disabled')
         details_btn.configure(state='disabled')
         def selection_changed(_event=None):
@@ -355,6 +457,33 @@ class App(TkinterDnD.Tk):
         self.last_record=record
         self.result_btn.configure(state='normal')
 
+    def start_undo(self, record, indices=None):
+        if self.busy:
+            return
+        latest = next((r for r in self.engine.history() if r['id'] == record['id']), record)
+        self.invalidate()
+        self.management.invalidate()
+        self.worker(lambda: self.engine.undo(latest, indices, self.management.protect_restored, self.task_control, self.report_phase), self.undone, controllable=True)
+
+    def retry_record(self, record, indices=None, window=None):
+        if self.busy:
+            return
+        latest = next((r for r in self.engine.history() if r['id'] == record['id']), record)
+        preview = self.engine.retry_plan(latest, indices)
+        if not preview['rows']:
+            messagebox.showinfo('没有可重试的文件', '只能重试失败、取消或尚未处理的文件。需核对的文件请先检查两处位置。', parent=self)
+            return
+        if not messagebox.askyesno('重试未处理文件', f'重试 {len(preview["rows"])} 个文件，仍按原目标处理。\n源文件变化或目标同名时会跳过，不会覆盖。', parent=self):
+            return
+        if window:
+            window.destroy()
+        self.worker(lambda: self.run_plan(preview,'重试'), self.management.completed, controllable=True)
+
+    def show_skipped(self, preview):
+        if preview is None:
+            return
+        self.show_record_details({'root': preview['root'], 'items': [], 'skipped_items': preview.get('skipped_items', [])})
+
     def show_record_details(self,record):
         if not record:
             return
@@ -368,7 +497,11 @@ class App(TkinterDnD.Tk):
         moved=sum(i['status']=='moved' for i in record['items'])
         failed=sum(i['status']=='failed' for i in record['items'])
         undone=sum(i['status']=='undone' for i in record['items'])
-        self.label(win,f'成功 {moved} · 已撤销 {undone} · 失败 {failed} · 目标 {record["root"]}',9,MUTED).pack(anchor='w',padx=24,pady=(0,10))
+        summary=self.label(win,f'成功 {moved} · 已撤销 {undone} · 失败 {failed} · 跳过 {len(record.get("skipped_items", []))} · 目标 {record["root"]}',9,MUTED)
+        summary.configure(wraplength=width-48,justify='left')
+        summary.pack(anchor='w',padx=24,pady=(0,10))
+        footer=tk.Frame(win,bg=BG)
+        footer.pack(side='bottom',fill='x',padx=24,pady=(0,16))
         shell=RoundedPanel(win,padx=14,pady=12)
         shell.pack(fill='both',expand=True,padx=24,pady=(0,20))
         body=shell.content
@@ -376,15 +509,36 @@ class App(TkinterDnD.Tk):
         for key,title,width in [('status','结果',90),('source','原文件',290),('target','目标文件',290),('error','原因',310)]:
             tree.heading(key,text=title)
             tree.column(key,width=width,minwidth=70)
-        for item in record['items']:
-            state={'moved':'已迁移','failed':'失败','undone':'已撤销','pending':'待确认','cancelled':'已取消'}.get(item['status'],item['status'])
-            tree.insert('','end',values=(state,item['source'],item['target'],item.get('error','')))
+        tree.configure(selectmode='extended')
+        for index, item in enumerate(record['items']):
+            state={'moved':'已迁移','failed':'失败','undone':'已撤销','pending':'待确认','cancelled':'已取消','queued':'待处理','restoring':'恢复中','needs_attention':'需核对'}.get(item['status'],item['status'])
+            tree.insert('','end',iid=str(index),values=(state,item['source'],item['target'],item.get('error','')))
+        for index, item in enumerate(record.get('skipped_items', [])):
+            tree.insert('','end',iid=f's{index}',values=('已跳过',item['source'],'',item['reason']))
         bar=ttk.Scrollbar(body,orient='vertical',command=tree.yview)
         bar.pack(side='right',fill='y')
         hbar=ttk.Scrollbar(body,orient='horizontal',command=tree.xview)
         hbar.pack(side='bottom',fill='x')
         tree.configure(yscrollcommand=bar.set,xscrollcommand=hbar.set)
         tree.pack(fill='both',expand=True)
+        def selected():
+            return {int(i) for i in tree.selection() if i.isdigit()}
+        if record.get('id'):
+            self.button(footer, '撤销选中文件', lambda: (win.destroy(), self.start_undo(record, selected_indices)) if not self.busy and (selected_indices := selected()) else None).pack(side='right')
+            self.button(footer, '重试选中文件', lambda: self.retry_record(record, selected(),win) if selected() else None).pack(side='right',padx=(0,8))
+        def locate(column):
+            selection=tree.selection()
+            if selection:
+                value=tree.item(selection[0],'values')[column]
+                if value:
+                    folder=Path(value).parent
+                    if folder.is_dir():
+                        os.startfile(str(folder))
+                    else:
+                        messagebox.showinfo('位置不可用','文件夹不存在或磁盘未连接。',parent=win)
+        self.button(footer,'打开原目录',lambda:locate(1)).pack(side='left')
+        self.button(footer,'打开目标目录',lambda:locate(2)).pack(side='left',padx=8)
+        win.details_tree=tree
         from backdrop import WaveBackdrop
         win.backdrop=WaveBackdrop(win,BG)
 
@@ -394,8 +548,10 @@ class App(TkinterDnD.Tk):
             latest=next((r for r in self.engine.history() if r['id']==self.last_record['id']),None)
             if latest:
                 self.set_last_record(latest)
-        self.status.set(f'已恢复 {count} 个文件，{len(errors)} 个未恢复。空分类目录会保留。')
+                self.catalog.apply_record(latest)
+        self.status.set(f'已恢复 {count} 个文件，{len(errors)} 个未恢复。恢复到监视来源的文件已排除自动归档。')
         self.management.status.set(self.status.get())
+        self.management.refresh_watch_window()
         if errors:
             messagebox.showwarning('部分文件未恢复', '\n'.join(errors[:12]))
 
@@ -406,13 +562,14 @@ class App(TkinterDnD.Tk):
             self.destroy()
 
     def destroy(self):
-        for timer in (getattr(self,'_poll_timer',None),getattr(getattr(self,'management',None),'_watch_timer',None)):
+        for timer in (getattr(self,'_poll_timer',None),getattr(self,'_startup_timer',None),getattr(getattr(self,'management',None),'_watch_timer',None)):
             if timer:
                 try:
                     self.after_cancel(timer)
                 except tk.TclError:
                     pass
         super().destroy()
+        self.instance_lock.release()
 
 
 def release_self_test(result_path):
@@ -427,7 +584,7 @@ def release_self_test(result_path):
             tkdnd=app.tk.call('package','require','tkdnd')
             assert app.logo_path.is_file()
             assert app.window_icon.width()>0
-            result={'ok':True,'tkdnd':str(tkdnd),'logo':True,'title':app.title(),
+            result={'ok':True,'tkdnd':str(tkdnd),'logo':True,'title':app.title(),'version':APP_VERSION,
                     'default_data_dir':str(default_data_dir()),
                     'portable':getattr(sys,'frozen',False) and (Path(sys.executable).parent/'便携模式.flag').is_file()}
         finally:
@@ -439,4 +596,7 @@ if __name__ == '__main__':
     if len(sys.argv)==3 and sys.argv[1]=='--self-test':
         release_self_test(sys.argv[2])
     else:
-        App().mainloop()
+        try:
+            App().mainloop()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('无法启动归序', str(exc))

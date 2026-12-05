@@ -6,16 +6,37 @@ from pathlib import Path
 from session_state import SessionState
 
 
+def path_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
 class WatchStore(SessionState):
+    def __init__(self, path):
+        super().__init__(path, self.valid_watches)
+
+    @staticmethod
+    def valid_watches(watches):
+        if not isinstance(watches, list):
+            return False
+        ids = set()
+        for watch in watches:
+            if not isinstance(watch, dict) or not all(isinstance(watch.get(k), str) and watch[k] for k in ('id', 'source', 'profile_id')):
+                return False
+            if watch['id'] in ids or not Path(watch['source']).is_absolute():
+                return False
+            ids.add(watch['id'])
+            if 'excluded' in watch and (not isinstance(watch['excluded'], list) or not all(isinstance(p, str) for p in watch['excluded'])):
+                return False
+            if 'baseline' in watch and (not isinstance(watch['baseline'], dict) or not all(isinstance(p, str) and isinstance(sig, list) and len(sig) == 2 and all(isinstance(n, int) for n in sig) for p, sig in watch['baseline'].items())):
+                return False
+            if any(key in watch and not isinstance(watch[key], bool) for key in ('enabled', 'new_only')):
+                return False
+            if watch.get('mode', 'auto') not in ('auto', 'suggest'):
+                return False
+        return True
+
     def load_watches(self):
-        try:
-            import json
-            data=json.loads(self.path.read_text(encoding='utf-8'))
-        except (OSError,ValueError):
-            return []
-        if not isinstance(data,list):
-            return []
-        return [w for w in data if isinstance(w,dict) and isinstance(w.get('id'),str) and isinstance(w.get('source'),str) and isinstance(w.get('profile_id'),str)]
+        return self.read([])
 
     def save_watches(self,watches):
         # SessionState's atomic writer accepts any JSON data.
@@ -29,6 +50,17 @@ class WatchScanner:
         self.clock=clock
         self.observed={}
         self.attempted={}
+        self.last_watch = None
+
+    @staticmethod
+    def baseline(source):
+        result = {}
+        with os.scandir(source) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False):
+                    stat = entry.stat(follow_symlinks=False)
+                    result[path_key(entry.path)] = [stat.st_dev, stat.st_ino]
+        return result
 
     def ready(self,watches):
         """Return at most one configured source and its unchanged, settled files."""
@@ -55,7 +87,14 @@ class WatchScanner:
                     stat=entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                key=(watch['id'],os.path.normcase(entry.path))
+                normalized = path_key(entry.path)
+                if normalized in watch.get('excluded', []):
+                    continue
+                if watch.get('new_only') and watch.get('baseline', {}).get(normalized) == [stat.st_dev, stat.st_ino]:
+                    continue
+                if getattr(stat, 'st_file_attributes', 0) & 0x400:
+                    continue
+                key=(watch['id'],normalized)
                 live.add(key)
                 sig=(stat.st_size,stat.st_mtime_ns)
                 previous=self.observed.get(key)
@@ -72,9 +111,16 @@ class WatchScanner:
             if key not in live:
                 self.observed.pop(key,None)
                 self.attempted.pop(key,None)
-        return found[0] if found else None
+        if not found:
+            return None
+        order = [w['id'] for w in watches]
+        start = (order.index(self.last_watch) + 1) % len(order) if self.last_watch in order else 0
+        ranks = {key: (index - start) % len(order) for index, key in enumerate(order)}
+        selected = min(found, key=lambda pair: ranks[pair[0]['id']])
+        self.last_watch = selected[0]['id']
+        return selected
 
     def mark_attempted(self,watch,paths):
         now=self.clock()
         for path in paths:
-            self.attempted[(watch['id'],os.path.normcase(path))]=now
+            self.attempted[(watch['id'],path_key(path))]=now

@@ -1,0 +1,20 @@
+[
+  {
+    "repository": "https://github.com/pyside/pyside-setup",
+    "tag": "v6.10.2",
+    "files": 8,
+    "archive_sha256": "57d635236dcbeb08927de88ebda0854dc409d403b1cca2f3b75af801fdfa38b6"
+  },
+  {
+    "repository": "https://github.com/qt/qtbase",
+    "tag": "v6.10.2",
+    "files": 143,
+    "archive_sha256": "95271bc1f32db239723f597ab1899e624e3b22a16678b88520dee51ad5035faa"
+  },
+  {
+    "repository": "https://github.com/qt/qtsvg",
+    "tag": "v6.10.2",
+    "files": 7,
+    "archive_sha256": "70c58c2ad2d99ce1caf7e394e8e6c8a328563b70f97f9428e5c48d28d913a504"
+  }
+]

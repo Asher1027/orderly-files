@@ -1,4 +1,6 @@
 import uuid
+import copy
+import threading
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -7,7 +9,7 @@ from managed import Registry, STANDARDS, preset, transfer_plan, import_plan, saf
 from modern import FolderCard, RoundedPanel, GradientWave
 from backdrop import WaveBackdrop
 from session_state import SessionState
-from watcher import WatchStore, WatchScanner
+from watcher import WatchStore, WatchScanner, path_key
 
 BG, WHITE, INK, MUTED = '#f5f5f7', '#ffffff', '#25272b', '#858b95'
 
@@ -21,6 +23,9 @@ class Management:
         self.watch_store=WatchStore(app.data_dir / 'watchers.json')
         self.watches=self.watch_store.load_watches()
         self.watch_scanner=WatchScanner()
+        self.watch_scanning=False
+        self.watch_creating=False
+        self.active_watch_id=None
         self.preview = None
         self.preview_window = None
         self.folder = None
@@ -339,8 +344,8 @@ class Management:
         self.status.set('正在分类并迁移…')
         def task():
             plan=import_plan(profile,paths,recursive,extensions)
-            return self.app.engine.execute(plan,self.app.progress_for('迁移')) if plan['rows'] else None
-        self.app.worker(task,self.direct_completed)
+            return self.app.run_plan(plan) if plan['rows'] else None
+        self.app.worker(task,self.direct_completed,controllable=True)
 
     def direct_completed(self,record):
         if record is None:
@@ -376,6 +381,7 @@ class Management:
         footer.pack(fill='x', padx=22, pady=16)
         self.app.button(footer, '重新生成', self.scan).pack(side='left')
         self.app.button(footer, '排除选中', self.exclude).pack(side='left', padx=8)
+        self.app.button(footer, '查看跳过项', lambda:self.app.show_skipped(self.preview)).pack(side='left')
         self.execute_btn = self.app.button(footer, '确认迁移', self.execute, True)
         self.execute_btn.pack(side='right')
         self.execute_btn.configure(state='normal' if self.preview and self.preview['rows'] else 'disabled')
@@ -399,6 +405,7 @@ class Management:
     def exclude(self):
         if self.preview and self.items is not None and not self.app.busy:
             ids = {int(i) for i in self.items.selection()}
+            self.preview.setdefault('skipped_items', []).extend({'source':r['source'],'reason':'用户在预览中排除'} for i,r in enumerate(self.preview['rows']) if i in ids)
             self.preview['rows'] = [r for i, r in enumerate(self.preview['rows']) if i not in ids]
             self.preview['skipped'] += len(ids)
             self.render(self.preview)
@@ -408,9 +415,9 @@ class Management:
             return
         preview = self.preview
         self.status.set('正在迁移…')
-        self.app.worker(lambda: self.app.engine.execute(preview,self.app.progress_for('迁移')), self.completed)
+        self.app.worker(lambda: self.app.run_plan(preview), self.completed,controllable=True)
 
-    def completed(self, record):
+    def completed(self, record, notify=True):
         self.app.set_last_record(record)
         moved_paths={r['source'].casefold() for r in record['items'] if r['status']=='moved'}
         self.paths=[p for p in self.paths if p.casefold() not in moved_paths]
@@ -420,8 +427,10 @@ class Management:
         self.invalidate()
         moved = sum(r['status'] == 'moved' for r in record['items'])
         errors = [Path(r['source']).name + '：' + r['error'] for r in record['items'] if r['status'] == 'failed']
-        self.status.set(f'已迁移 {moved} 个文件，失败 {len(errors)} 个。可从操作记录撤销。')
-        if errors:
+        cancelled = sum(r['status']=='cancelled' for r in record['items'])
+        attention = sum(r['status'] in {'needs_attention','pending'} for r in record['items'])
+        self.status.set(f'已迁移 {moved} 个，失败 {len(errors)} 个，取消 {cancelled} 个，需核对 {attention} 个。可查看结果、重试或撤销。')
+        if errors and notify:
             messagebox.showwarning('部分文件未迁移', '\n'.join(errors[:15]))
 
     def editor(self, profile=None):
@@ -441,12 +450,14 @@ class Management:
         win.configure(bg=BG)
         self.app.label(win,'自动监视来源文件夹',18,bold=True).pack(anchor='w',padx=24,pady=(20,8))
         self.app.label(win,'当前托管目标：'+(profile_at_open['name'] if profile_at_open else '请先选择托管目标'),10).pack(anchor='w',padx=24,pady=(0,6))
-        self.app.label(win,'软件运行期间，来源中的文件保持稳定后会自动归档。包含启用时已有文件，仅监视当前层级。',9,MUTED).pack(anchor='w',padx=24,pady=(0,12))
+        self.app.label(win,'仅监视当前层级；新增监视默认只处理新文件。撤销恢复的文件会被排除，直到手动解除。',9,MUTED).pack(anchor='w',padx=24,pady=(0,8))
+        include_existing=tk.BooleanVar(value=False)
+        ttk.Checkbutton(win,text='添加来源时也处理已有文件',variable=include_existing).pack(anchor='w',padx=24,pady=(0,12))
         shell=RoundedPanel(win,padx=14,pady=12)
         shell.pack(fill='both',expand=True,padx=24)
         box=shell.content
-        tree=ttk.Treeview(box,columns=('state','source','target'),show='headings')
-        for key,title,size in [('state','状态',90),('source','来源文件夹',430),('target','托管目标',220)]:
+        tree=ttk.Treeview(box,columns=('state','source','target','mode','excluded'),show='headings')
+        for key,title,size in [('state','状态',80),('source','来源文件夹',290),('target','托管目标',150),('mode','范围',120),('excluded','撤销排除',90)]:
             tree.heading(key,text=title)
             tree.column(key,width=size,minwidth=70)
         tree.pack(fill='both',expand=True)
@@ -455,8 +466,10 @@ class Management:
             tree.delete(*tree.get_children())
             profiles={p['id']:p for p in self.registry.profiles}
             for i,watch in enumerate(self.watches):
-                tree.insert('','end',iid=str(i),values=('运行中' if watch.get('enabled') else '已暂停',watch['source'],profiles.get(watch['profile_id'],{}).get('name','目标不存在')))
+                tree.insert('','end',iid=str(i),values=('运行中' if watch.get('enabled') else '已暂停',watch['source'],profiles.get(watch['profile_id'],{}).get('name','目标不存在'),'仅新文件' if watch.get('new_only') else '包含已有',len(watch.get('excluded',[]))))
         def add():
+            if self.app.busy or self.watch_creating:
+                return
             profile=profile_at_open
             if not profile:
                 messagebox.showinfo('选择目标','请先在主界面选中一个托管目标。',parent=win)
@@ -473,54 +486,159 @@ class Management:
             if source==target or source.is_relative_to(target) or target.is_relative_to(source):
                 messagebox.showerror('无法监视','来源与托管目标不能相同或互相包含。',parent=win)
                 return
-            if any(Path(w['source'])==source and w['profile_id']==profile['id'] for w in self.watches):
-                messagebox.showinfo('已添加','这个来源和目标已在列表中。',parent=win)
+            if any(Path(w['source'])==source for w in self.watches):
+                messagebox.showinfo('已添加','这个来源已在列表中；请先移除旧监视再更换目标。',parent=win)
                 return
-            self.watches.append({'id':uuid.uuid4().hex,'source':str(source),'profile_id':profile['id'],'enabled':True})
-            self.watch_store.save_watches(self.watches)
-            redraw()
-            self.status.set('已监视 '+source.name+'；软件运行期间会自动归档新文件。')
+            watch={'id':uuid.uuid4().hex,'source':str(source),'profile_id':profile['id'],'enabled':True,'new_only':not include_existing.get(),'excluded':[]}
+            self.watch_creating=True
+            self.status.set('正在记录来源中已有的文件…')
+            def create():
+                try:
+                    watch['baseline']=WatchScanner.baseline(source) if watch['new_only'] else {}
+                    self.app.events.put(('watch_added',watch,None))
+                except OSError as exc:
+                    self.app.events.put(('watch_added',None,str(exc)))
+            threading.Thread(target=create,daemon=True).start()
         def toggle():
-            if tree.selection():
-                watch=self.watches[int(tree.selection()[0])]
+            if not self.app.busy and tree.selection():
+                updated=copy.deepcopy(self.watches)
+                watch=updated[int(tree.selection()[0])]
                 watch['enabled']=not watch.get('enabled',False)
-                self.watch_store.save_watches(self.watches)
-                redraw()
+                self.update_watches(updated)
         def remove():
-            if tree.selection():
-                self.watches.pop(int(tree.selection()[0]))
-                self.watch_store.save_watches(self.watches)
-                redraw()
+            if not self.app.busy and tree.selection():
+                updated=copy.deepcopy(self.watches)
+                updated.pop(int(tree.selection()[0]))
+                self.update_watches(updated)
+        def release_exclusions():
+            if self.app.busy or not tree.selection():
+                return
+            watch=self.watches[int(tree.selection()[0])]
+            count=len(watch.get('excluded',[]))
+            if count and messagebox.askyesno('解除撤销排除',f'解除 {count} 个路径的排除？\n这些位置的文件将重新受此监视处理；原先已有的文件仍遵循监视范围。',parent=win):
+                updated=copy.deepcopy(self.watches)
+                updated[int(tree.selection()[0])]['excluded']=[]
+                self.update_watches(updated)
         footer=RoundedPanel(win,padx=14,pady=10)
         footer.pack(fill='x',padx=24,pady=(12,20))
         self.app.button(footer.content,'添加来源文件夹',add,True).pack(side='left')
         self.app.button(footer.content,'暂停 / 启用',toggle).pack(side='left',padx=8)
         self.app.button(footer.content,'移除',remove).pack(side='left')
+        self.app.button(footer.content,'解除撤销排除',release_exclusions).pack(side='left',padx=8)
+        win.redraw_watches=redraw
+        self.watch_window=win
         redraw()
         win.backdrop=WaveBackdrop(win,BG)
 
     def watch_tick(self):
         try:
-            if not self.app.busy and self.watches:
-                available=[w for w in self.watches if any(p['id']==w['profile_id'] for p in self.registry.profiles)]
-                ready=self.watch_scanner.ready(available)
-                if ready:
-                    watch,paths=ready
-                    profile=next(p for p in self.registry.profiles if p['id']==watch['profile_id'])
-                    source_root=Path(watch['source']).resolve()
-                    target_root=Path(profile['path']).resolve()
-                    if source_root==target_root or source_root.is_relative_to(target_root) or target_root.is_relative_to(source_root):
-                        self.status.set('监视来源与目标发生重叠，已跳过：'+watch['source'])
-                        return
-                    self.watch_scanner.mark_attempted(watch,paths)
-                    self.status.set(f'自动归档 {len(paths)} 个文件到「{profile["name"]}」…')
-                    def task():
-                        preview=import_plan(profile,paths)
-                        return self.app.engine.execute(preview,self.app.progress_for('自动归档')) if preview['rows'] else None
-                    self.app.worker(task,lambda record:self.completed(record) if record else None)
+            if not self.app.busy and self.watches and not self.watch_scanning:
+                available=copy.deepcopy([w for w in self.watches if any(p['id']==w['profile_id'] for p in self.registry.profiles)])
+                self.watch_scanning=True
+                def scan():
+                    try:
+                        self.app.events.put(('watch_scan',self.watch_scanner.ready(available),None))
+                    except Exception as exc:
+                        self.app.events.put(('watch_scan',None,str(exc)))
+                threading.Thread(target=scan,daemon=True).start()
         finally:
             if self.app.winfo_exists():
                 self._watch_timer=self.app.after(5000,self.watch_tick)
+
+    def watch_ready(self, ready, error=None):
+        self.watch_scanning=False
+        if error:
+            self.status.set('自动监视暂未完成检查：'+error)
+        if not ready or self.app.busy:
+            return
+        snapshot,paths=ready
+        watch=next((w for w in self.watches if w['id']==snapshot['id']),None)
+        if watch != snapshot or not watch.get('enabled'):
+            return
+        profile=next((p for p in self.registry.profiles if p['id']==watch['profile_id']),None)
+        if not profile:
+            return
+        try:
+            source_root=Path(watch['source']).resolve(strict=True)
+            target_root=Path(profile['path']).resolve(strict=True)
+        except OSError:
+            self.status.set('监视来源或目标不可用，请检查磁盘连接。')
+            return
+        if source_root==target_root or source_root.is_relative_to(target_root) or target_root.is_relative_to(source_root):
+            self.status.set('监视来源与目标发生重叠，已跳过：'+watch['source'])
+            return
+        self.watch_scanner.mark_attempted(watch,paths)
+        self.status.set(f'自动归档 {len(paths)} 个文件到「{profile["name"]}」…')
+        def task():
+            preview=import_plan(profile,paths)
+            return self.app.run_plan(preview,'自动归档') if preview['rows'] else None
+        self.active_watch_id=watch['id']
+        self.app.worker(task,lambda record:self.completed(record,notify=False) if record else None,controllable=True,quiet=True)
+
+    def watch_added(self, watch, error=None):
+        if self.app.busy:
+            self.app.after(100,lambda:self.watch_added(watch,error))
+            return
+        self.watch_creating=False
+        if error:
+            messagebox.showerror('未添加自动监视',error,parent=self.app)
+            return
+        if not any(p['id']==watch['profile_id'] for p in self.registry.profiles):
+            self.status.set('托管目标已移除，未添加监视。')
+            return
+        if any(path_key(w['source'])==path_key(watch['source']) for w in self.watches):
+            return
+        try:
+            self.watch_store.save_watches(self.watches+[watch])
+            self.watches.append(watch)
+            self.status.set('已添加监视：'+watch['source'])
+            self.refresh_watch_window()
+        except (OSError,ValueError) as exc:
+            messagebox.showerror('未保存自动监视',str(exc),parent=self.app)
+
+    def refresh_watch_window(self):
+        win=getattr(self,'watch_window',None)
+        if win and win.winfo_exists():
+            win.redraw_watches()
+
+    def update_watches(self, updated):
+        try:
+            self.watch_store.save_watches(updated)
+            self.watches=updated
+            self.refresh_watch_window()
+            return True
+        except (OSError,ValueError) as exc:
+            messagebox.showerror('未保存自动监视',str(exc),parent=self.app)
+            return False
+
+    def pause_active_watch(self):
+        if not self.active_watch_id:
+            return
+        updated=copy.deepcopy(self.watches)
+        for watch in updated:
+            if watch['id']==self.active_watch_id:
+                watch['enabled']=False
+        try:
+            self.watch_store.save_watches(updated)
+            self.watches=updated
+            self.refresh_watch_window()
+        except (OSError,ValueError) as exc:
+            self.status.set('任务已请求取消，但监视暂停状态未保存：'+str(exc))
+
+    def protect_restored(self, source):
+        """Persist exclusions before a file is restored; runs in the worker."""
+        updated=copy.deepcopy(self.watches)
+        changed=False
+        for watch in updated:
+            if path_key(source.parent)==path_key(watch['source']):
+                excluded=watch.setdefault('excluded',[])
+                key=path_key(source)
+                if key not in excluded:
+                    excluded.append(key)
+                    changed=True
+        if changed:
+            self.watch_store.save_watches(updated)
+            self.watches=updated
 
 
 class ProfileEditor(tk.Toplevel):

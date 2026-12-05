@@ -12,6 +12,7 @@ dist/
 **/用户数据/
 preview-*.png
 !preview-local.png
+!preview-workbench.png
 .DS_Store
 Thumbs.db
 .vscode/

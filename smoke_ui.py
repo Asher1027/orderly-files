@@ -191,11 +191,12 @@ def run():
 def pump(app):
     app.update()
     end = time.monotonic() + 15
-    while app.busy and time.monotonic() < end:
+    while (app.busy or app.management.watch_scanning or not app.events.empty()) and time.monotonic() < end:
         app.update()
         time.sleep(0.02)
     app.update()
     assert not app.busy, 'UI operation timed out'
+    assert not app.management.watch_scanning, 'Watcher scan timed out'
 
 
 if __name__ == '__main__':

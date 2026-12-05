@@ -1,18 +1,20 @@
 """Build standalone and portable Windows releases with PyInstaller."""
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from version import APP_VERSION
 
 
 ROOT=Path(__file__).resolve().parent
-RELEASE=ROOT/'release'
+VERSION=APP_VERSION
+RELEASE=ROOT/'release'/('v'+VERSION)
 BUILD=ROOT/'build'
 NAME='归序'
-VERSION='1.0.0'
 
 
 def bundle(mode):
@@ -25,17 +27,29 @@ def bundle(mode):
              '--distpath',str(BUILD/mode/'dist'),
              '--workpath',str(BUILD/mode/'work'),
              '--specpath',str(BUILD/mode/'spec'),
-             '--onefile' if mode=='single' else '--onedir',str(ROOT/'app.py')]
-    subprocess.run(command,cwd=ROOT,check=True)
+             '--onefile' if mode=='single' else '--onedir',str(ROOT/'entry.py')]
+    # Ambient desktop tools can expose incompatible ICU/zlib DLLs on PATH.
+    # Resolve dependencies from this build environment and Windows only.
+    environment=os.environ.copy()
+    system=Path(os.environ.get('SystemRoot',r'C:\Windows'))
+    site=Path(sys.prefix)/'Lib'/'site-packages'
+    environment['PATH']=os.pathsep.join(str(p) for p in (
+        Path(sys.executable).parent,Path(sys.base_prefix),Path(sys.base_prefix)/'DLLs',
+        site/'PySide6',site/'PIL',system/'System32',system))
+    for key in ('PYTHONPATH','QT_PLUGIN_PATH','QML2_IMPORT_PATH'):
+        environment.pop(key,None)
+    subprocess.run(command,cwd=ROOT,check=True,env=environment)
     return BUILD/mode/'dist'/NAME
 
 
 def verify(executable,kind):
     report=BUILD/f'{kind}-smoke.json'
     report.unlink(missing_ok=True)
-    subprocess.run([str(executable),'--self-test',str(report)],cwd=ROOT,check=True,timeout=120)
+    result=subprocess.run([str(executable),'--self-test',str(report)],cwd=ROOT,check=False,timeout=120)
+    if not report.is_file():
+        raise RuntimeError(f'{kind} self-test returned {result.returncode} without a diagnostic report.')
     data=json.loads(report.read_text(encoding='utf-8'))
-    if not data.get('ok') or not data.get('logo') or not data.get('tkdnd'):
+    if not all(data.get(key) for key in ('ok','logo','workbench','catalog','preview','tag_move_undo')) or data.get('version')!=VERSION:
         raise RuntimeError(f'{kind} self-test failed: {data}')
     return data
 
@@ -51,7 +65,7 @@ def digest(path):
 def main():
     if sys.platform!='win32':
         raise SystemExit('请在 Windows x64 上构建。')
-    RELEASE.mkdir(exist_ok=True)
+    RELEASE.mkdir(parents=True,exist_ok=True)
     portable=RELEASE/(NAME+'-便携版')
     archive=RELEASE/(NAME+'-便携版.zip')
     setup=RELEASE/(NAME+'-Setup-v'+VERSION+'.exe')
@@ -69,6 +83,8 @@ def main():
            '便携包请先完整解压，再运行文件夹内的 归序.exe。\n'
            '便携版的托管设置、待分类清单和撤销记录保存在同目录的「用户数据」文件夹。\n'
            '自动监视仅在软件运行期间生效。\n'
+           '工作台支持资料库浏览、名称与属性搜索、图片和文本预览、标签及收藏。\n'
+           '经典整理界面可在命令行通过 归序.exe --classic 启动。\n'
            '如从只读位置运行，请先把整个文件夹复制到可写位置。\n')
     (portable/'使用说明.txt').write_text(guide,encoding='utf-8')
     notices=portable/'第三方许可'
@@ -81,7 +97,18 @@ def main():
     }
     for name,source in license_files.items():
         shutil.copy2(source,notices/name)
-    compiled=subprocess.run([str(compiler),str(ROOT/'归序安装包.iss')],cwd=ROOT,
+    for package in ('pyside6_essentials','shiboken6'):
+        matches=list((Path(sys.prefix)/'Lib'/'site-packages').glob(package+'-*.dist-info/licenses'))
+        if len(matches)!=1:
+            raise FileNotFoundError('未找到唯一的第三方许可目录：'+package)
+        shutil.copytree(matches[0],notices/package)
+    qt_notices=ROOT/'third_party'/'qt-notices'
+    if not (qt_notices/'pyside-setup'/'LICENSES'/'LGPL-3.0-only.txt').is_file():
+        raise FileNotFoundError('缺少 Qt 开源许可缓存：'+str(qt_notices))
+    shutil.copytree(qt_notices,notices/'Qt-6.10.2')
+    shutil.copy2(ROOT/'LICENSE',portable/'LICENSE.txt')
+    shutil.copy2(ROOT/'工作台使用指南.md',portable/'工作台使用指南.md')
+    compiled=subprocess.run([str(compiler),'/DMyAppVersion='+VERSION,'/DReleaseRoot='+str(RELEASE.relative_to(ROOT)),str(ROOT/'归序安装包.iss')],cwd=ROOT,
                             capture_output=True,text=True,encoding='utf-8',errors='replace')
     if compiled.returncode:
         raise RuntimeError('安装程序编译失败：\n'+compiled.stdout[-4000:]+compiled.stderr[-1000:])
@@ -100,7 +127,7 @@ def main():
     (RELEASE/'SHA256.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
     (RELEASE/'发布说明.txt').write_text(
         f'{NAME} v{VERSION} · Windows x64\n\n'
-        '安装版：双击「归序-Setup-v1.0.0.exe」，按向导安装。可从开始菜单启动或在系统设置中卸载。\n'
+        f'安装版：双击「归序-Setup-v{VERSION}.exe」，按向导安装。可从开始菜单启动或在系统设置中卸载。\n'
         '便携版：完整解压「归序-便携版.zip」，双击文件夹内的「归序.exe」。\n'
         '便携版数据保存在同目录的「用户数据」中；安装版数据保存在 %LOCALAPPDATA%\\GuiyiOrganizer。\n'
         '安装包离线安装，不需要另行下载 Python 或软件组件。\n'

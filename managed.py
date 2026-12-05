@@ -1,14 +1,19 @@
 """Managed destinations and deterministic, user-defined classification."""
-import json
 import os
 import re
-import uuid
 from datetime import datetime
 from pathlib import Path
 
-from core import GROUPS, regular, signature, validate
+from core import GROUPS, regular, signature, validate, skip_reason, error_text
+from session_state import SessionState
 
-STANDARDS = ['文件类型', '文件名关键词', '修改月份', '扩展名']
+STANDARDS = ['文件类型', '文件名关键词', '修改月份', '扩展名', '组合条件']
+
+TEMPLATES = {
+    '学习资料': [{'name': '课程文档', 'match': '扩展名=pdf,doc,docx,ppt,pptx'}, {'name': '课程图片', 'match': '扩展名=jpg,jpeg,png'}],
+    '办公票据': [{'name': '合同', 'match': '关键词=合同,协议;扩展名=pdf,doc,docx'}, {'name': '发票', 'match': '关键词=发票,收据'}],
+    '项目资料': [{'name': '设计资料', 'match': '关键词=设计,方案'}, {'name': '项目文档', 'match': '扩展名=pdf,doc,docx,md'}],
+}
 
 
 def safe_name(name):
@@ -27,6 +32,8 @@ def preset(standard):
     if standard == '修改月份':
         month = datetime.now().strftime('%Y-%m')
         return [{'name': month, 'match': month}]
+    if standard == '组合条件':
+        return [dict(row) for row in TEMPLATES['办公票据']]
     return [{'name': 'PDF', 'match': 'pdf'}, {'name': '图片', 'match': 'jpg,png,webp'}]
 
 
@@ -40,6 +47,8 @@ def check_profile(profile):
             raise ValueError('子文件夹名称不能重复。')
         names.add(key)
         terms = split_terms(row['match'])
+        if profile['standard'] == '组合条件':
+            parse_conditions(row['match'])
         if profile['standard'] == '修改月份' and any(not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', t) for t in terms):
             raise ValueError('月份请填写 YYYY-MM，例如 2026-09。')
     fallback = safe_name(profile['fallback'])
@@ -51,10 +60,53 @@ def split_terms(value):
     return [s.strip().casefold() for s in re.split(r'[,，;；\n]', value) if s.strip()]
 
 
+def parse_conditions(value):
+    conditions = {}
+    for segment in re.split(r'[;；\n]', value):
+        if not segment.strip():
+            continue
+        key, separator, raw = segment.partition('=')
+        key = key.strip()
+        terms = split_terms(raw)
+        if not separator or key not in {'关键词', '扩展名', '月份'} or key in conditions or not terms:
+            raise ValueError('组合条件格式示例：关键词=合同,协议;扩展名=pdf,docx')
+        if key == '月份' and any(not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', term) for term in terms):
+            raise ValueError('月份请填写 YYYY-MM。')
+        conditions[key] = terms
+    if not conditions:
+        raise ValueError('组合规则至少需要一个条件。')
+    return conditions
+
+
 class Registry:
     def __init__(self, path):
         self.path = Path(path)
-        self.profiles = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else []
+        self.store = SessionState(self.path, self.valid_profiles)
+        self.profiles = self.store.read([])
+        self.warning = self.store.warning
+
+    @staticmethod
+    def valid_profiles(profiles):
+        if not isinstance(profiles, list):
+            return False
+        ids, paths = set(), set()
+        for profile in profiles:
+            if not isinstance(profile, dict) or not all(isinstance(profile.get(k), str) for k in ('id', 'name', 'path', 'standard', 'fallback')):
+                return False
+            if not profile['id'] or not profile['name'] or not Path(profile['path']).is_absolute():
+                return False
+            if not isinstance(profile.get('rules'), list) or not all(isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ('name', 'match')) for r in profile['rules']):
+                return False
+            try:
+                check_profile(profile)
+            except (ValueError, TypeError, KeyError):
+                return False
+            key = os.path.normcase(os.path.abspath(profile['path']))
+            if profile['id'] in ids or key in paths:
+                return False
+            ids.add(profile['id'])
+            paths.add(key)
+        return True
 
     def save(self, profile):
         check_profile(profile)
@@ -77,41 +129,46 @@ class Registry:
         return saved
 
     def write(self, profiles):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix('.tmp')
-        with tmp.open('w', encoding='utf-8') as stream:
-            json.dump(profiles, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        tmp.replace(self.path)
+        self.store.save(profiles)
         self.profiles = profiles
 
     def remove(self, profile_id):
         self.write([p for p in self.profiles if p['id'] != profile_id])
 
 
-def category(source, profile):
+def classify(source, profile):
     standard = profile['standard']
     value = source.suffix.lower().lstrip('.') if standard in {'文件类型', '扩展名'} else source.name.casefold()
     if standard == '修改月份':
         value = datetime.fromtimestamp(source.stat().st_mtime).strftime('%Y-%m')
     for rule in profile['rules']:
         terms = split_terms(rule['match'])
-        if standard == '文件名关键词':
+        if standard == '组合条件':
+            conditions = parse_conditions(rule['match'])
+            matched = all(
+                any(term in source.name.casefold() for term in values) if key == '关键词' else
+                source.suffix.lower().lstrip('.') in [term.lstrip('.') for term in values] if key == '扩展名' else
+                datetime.fromtimestamp(source.stat().st_mtime).strftime('%Y-%m') in values
+                for key, values in conditions.items())
+        elif standard == '文件名关键词':
             matched = any(term in value for term in terms)
         else:
             matched = value in [term.lstrip('.') for term in terms]
         if matched:
-            return rule['name']
-    return profile['fallback']
+            return rule['name'], f'{standard}：{rule["match"]}'
+    return profile['fallback'], '未命中规则，使用默认分类'
 
 
-def transfer_plan(profile, folder=None, files=None, recursive=False, extensions=''):
+def category(source, profile):
+    return classify(source, profile)[0]
+
+
+def transfer_plan(profile, folder=None, files=None, recursive=False, extensions='', preserve_tree=False):
     check_profile(profile)
     root = Path(profile['path']).resolve(strict=True)
     if not root.is_dir():
         raise ValueError('托管目标不是文件夹。')
-    candidates, skipped = [], 0
+    candidates, skipped_items = [], []
     if folder:
         origin = Path(folder).resolve(strict=True)
         if not origin.is_dir():
@@ -123,7 +180,7 @@ def transfer_plan(profile, folder=None, files=None, recursive=False, extensions=
                 raise error
             for parent, dirs, names in os.walk(origin, followlinks=False, onerror=walk_error):
                 kept = [d for d in dirs if not d.startswith('.') and not (Path(parent) / d).is_symlink() and not getattr(Path(parent) / d, 'is_junction', lambda: False)()]
-                skipped += len(dirs) - len(kept)
+                skipped_items.extend({'source': str(Path(parent) / d), 'reason': '隐藏目录或目录链接，未递归'} for d in dirs if d not in kept)
                 dirs[:] = kept
                 candidates.extend(Path(parent) / n for n in names)
         else:
@@ -137,17 +194,18 @@ def transfer_plan(profile, folder=None, files=None, recursive=False, extensions=
             continue
         seen.add(str(source).casefold())
         try:
-            if not regular(source) or source.name.startswith('.') or source.suffix.lower() in {'.tmp', '.part', '.crdownload'}:
-                skipped += 1
-                continue
-            if allowed and source.suffix.casefold().lstrip('.') not in allowed:
-                skipped += 1
+            reason = skip_reason(source, allowed)
+            if reason:
+                skipped_items.append({'source': str(source), 'reason': reason})
                 continue
             source = source.resolve(strict=True)
-            dest_dir = root / category(source, profile)
+            destination, match_reason = classify(source, profile)
+            dest_dir = root / destination
+            if preserve_tree and folder:
+                dest_dir = dest_dir / source.parent.relative_to(origin)
             validate(root, dest_dir / source.name)
             if source.parent == dest_dir:
-                skipped += 1
+                skipped_items.append({'source': str(source), 'reason': '文件已在正确分类目录中'})
                 continue
             target = dest_dir / source.name
             number = 2
@@ -156,25 +214,25 @@ def transfer_plan(profile, folder=None, files=None, recursive=False, extensions=
                 number += 1
             reserved.add(str(target).casefold())
             sig = signature(source)
-            rows.append({'source': str(source), 'source_root': str(origin if folder else source.parent), 'target': str(target), 'signature': sig, 'size': sig[0]})
-        except OSError:
-            skipped += 1
-    return {'root': str(root), 'rows': rows, 'skipped': skipped}
+            rows.append({'source': str(source), 'source_root': str(origin if folder else source.parent), 'target': str(target), 'signature': sig, 'size': sig[0], 'reason': match_reason, 'conflict': '重名，已编号' if number > 2 else '无'})
+        except OSError as exc:
+            skipped_items.append({'source': str(source), 'reason': error_text(exc)})
+    return {'root': str(root), 'rows': rows, 'skipped': len(skipped_items), 'skipped_items': skipped_items}
 
 
-def import_plan(profile, paths, recursive=False, extensions=''):
+def import_plan(profile, paths, recursive=False, extensions='', preserve_tree=False):
     """Combine a mixed Explorer drop into one collision-free transaction."""
-    rows, seen, reserved, skipped = [], set(), set(), 0
+    rows, seen, reserved, skipped_items = [], set(), set(), []
     root = Path(profile['path']).resolve(strict=True)
     for raw in paths:
         path = Path(raw).expanduser().absolute()
         if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
-            skipped += 1
+            skipped_items.append({'source': str(path), 'reason': '文件或目录链接，未处理'})
             continue
         if not path.exists():
             raise ValueError(f'路径不存在：{path}')
-        part = transfer_plan(profile, folder=str(path) if path.is_dir() else None, files=None if path.is_dir() else [str(path)], recursive=recursive, extensions=extensions)
-        skipped += part['skipped']
+        part = transfer_plan(profile, folder=str(path) if path.is_dir() else None, files=None if path.is_dir() else [str(path)], recursive=recursive, extensions=extensions, preserve_tree=preserve_tree)
+        skipped_items.extend(part.get('skipped_items', []))
         for row in part['rows']:
             key = row['source'].casefold()
             if key in seen:
@@ -186,6 +244,9 @@ def import_plan(profile, paths, recursive=False, extensions=''):
                 target = target.parent / f'{source.stem} ({number}){source.suffix}'
                 number += 1
             row['target'] = str(target)
+            if number > 2:
+                row['conflict'] = '重名，已编号'
             reserved.add(str(target).casefold())
             rows.append(row)
-    return {'root': str(root), 'rows': rows, 'skipped': skipped}
+    skipped_items = list({(i['source'].casefold(), i['reason']): i for i in skipped_items}.values())
+    return {'root': str(root), 'rows': rows, 'skipped': len(skipped_items), 'skipped_items': skipped_items}
