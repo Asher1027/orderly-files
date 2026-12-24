@@ -12,6 +12,10 @@ namespace Guixu.App;
 public partial class App : Application
 {
     private Window? _window;
+    private MainWindow? _mainWindow;
+    private SearchWindow? _searchWindow;
+    private AgentLink? _standaloneAgent;
+    private SpikeOptions _options = null!;
     private CancellationTokenSource? _instanceStop;
 
     public App()
@@ -26,6 +30,7 @@ public partial class App : Application
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         var options = SpikeOptions.Parse(Environment.GetCommandLineArgs());
+        _options = options;
         var aumid = options.Aumid ?? "Guixu.Workstation";
         try
         {
@@ -43,9 +48,9 @@ public partial class App : Application
             return;
         }
 
-        // 单实例唤起：正常启动主窗口时，若已有运行中的主窗口则把参数传过去唤起它，本进程安静退出。
-        var isNormalMain = !options.UseSpike && options.Design is null && options.SelfTest is null && options.Pipe is null;
-        if (isNormalMain && await TryActivateExistingAsync(options))
+        // 单实例唤起：正常启动主窗口、搜索条或快速预览时，若已有运行中的界面进程则把请求传过去唤起它，本进程安静退出。
+        var isNormalInstance = !options.UseSpike && options.Design is null && options.SelfTest is null && options.Pipe is null;
+        if (isNormalInstance && await TryActivateExistingAsync(options))
         {
             Exit();
             return;
@@ -53,17 +58,48 @@ public partial class App : Application
 
         // 设计变量要在第一个窗口创建之前装进应用资源。
         Tokens.Install(Resources);
+
+        // 仅唤起全局搜索条或空格快速预览时，不必先加载完整主窗口，保证冷启动在 1 秒以内完成。
+        if (options.SearchBar is not null || options.QuickPreview is not null)
+        {
+            _standaloneAgent = new AgentLink(PipeNames.ForCurrentUser(options.Pipe), AgentLink.FindAgent(options.Agent), options.AgentArguments());
+            _searchWindow = new SearchWindow(
+                options,
+                _standaloneAgent,
+                EnsureMainAndLocateAsync,
+                isStandalone: true,
+                onDismissedStandalone: () =>
+                {
+                    if (_mainWindow is null)
+                    {
+                        _instanceStop?.Cancel();
+                        Exit();
+                    }
+                });
+            _window = _searchWindow;
+            if (isNormalInstance)
+            {
+                _instanceStop = new CancellationTokenSource();
+                _ = RunActivationServerAsync(_instanceStop.Token);
+            }
+            if (options.QuickPreview is { Length: > 0 } previewPath)
+                await _searchWindow.ShowDirectPreviewAsync(previewPath, activate: options.SelfTest is null);
+            else
+                await _searchWindow.ShowSearchAsync(options.SearchBar, activate: options.SelfTest is null);
+            return;
+        }
+
         _window = options.Design is not null
             ? new DesignWindow(options.Design, options.Theme == "dark" ? ElementTheme.Dark : ElementTheme.Light)
             : options.UseSpike
                 ? new SpikeWindow(options)
-                : new MainWindow(options);
+                : (_mainWindow = new MainWindow(options));
 
-        if (isNormalMain && _window is MainWindow main)
+        if (isNormalInstance && _mainWindow is not null)
         {
             _instanceStop = new CancellationTokenSource();
-            _ = RunActivationServerAsync(main, _instanceStop.Token);
-            main.Closed += (_, _) => _instanceStop.Cancel();
+            _ = RunActivationServerAsync(_instanceStop.Token);
+            _mainWindow.Closed += (_, _) => _instanceStop.Cancel();
         }
 
         // 自检时窗口照常显示但不抢焦点，不打扰正在用电脑的人。
@@ -85,7 +121,10 @@ public partial class App : Application
         {
             await using var pipe = new NamedPipeClientStream(".", ActivationPipeName(), PipeDirection.Out, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             await pipe.ConnectAsync(200);
-            var message = Encoding.UTF8.GetBytes($"{options.Open ?? ""}\n{options.Page ?? ""}");
+            var text = options.QuickPreview is not null ? $"__preview__\n{options.QuickPreview}"
+                : options.SearchBar is not null ? $"__search__\n{options.SearchBar}"
+                : $"{options.Open ?? ""}\n{options.Page ?? ""}";
+            var message = Encoding.UTF8.GetBytes(text);
             await pipe.WriteAsync(message);
             await pipe.FlushAsync();
             return true;
@@ -96,7 +135,30 @@ public partial class App : Application
         }
     }
 
-    private static async Task RunActivationServerAsync(MainWindow window, CancellationToken cancellation)
+    private async Task EnsureMainAndLocateAsync(string? folder, string? page, string? selectPath)
+    {
+        if (_mainWindow is null)
+        {
+            var initial = _options with { Open = folder ?? _options.Open, Page = page, SearchBar = null, QuickPreview = null };
+            _mainWindow = new MainWindow(initial);
+            _mainWindow.Closed += (_, _) =>
+            {
+                _mainWindow = null;
+                if (_searchWindow is null)
+                    _instanceStop?.Cancel();
+            };
+            _mainWindow.Activate();
+            if (!string.IsNullOrEmpty(selectPath))
+            {
+                await Task.Delay(250);
+                await _mainWindow.HandleExternalActivationAsync(folder, page, selectPath);
+            }
+            return;
+        }
+        await _mainWindow.HandleExternalActivationAsync(folder, page, selectPath);
+    }
+
+    private async Task RunActivationServerAsync(CancellationToken cancellation)
     {
         var pipeName = ActivationPipeName();
         while (!cancellation.IsCancellationRequested)
@@ -108,9 +170,30 @@ public partial class App : Application
                 using var reader = new StreamReader(server, Encoding.UTF8);
                 var payload = await reader.ReadToEndAsync(cancellation);
                 var parts = payload.Split('\n');
-                var open = parts.ElementAtOrDefault(0);
-                var page = parts.ElementAtOrDefault(1);
-                window.DispatcherQueue.TryEnqueue(async () => await window.HandleExternalActivationAsync(open, page));
+                var first = parts.ElementAtOrDefault(0);
+                var second = parts.ElementAtOrDefault(1);
+                var dq = _mainWindow?.DispatcherQueue ?? _searchWindow?.DispatcherQueue;
+                dq?.TryEnqueue(async () =>
+                {
+                    if (first == "__search__")
+                    {
+                        if (_mainWindow is not null)
+                            await _mainWindow.OpenOwnedSearchWindowAsync(second);
+                        else if (_searchWindow is not null)
+                            await _searchWindow.ShowSearchAsync(second);
+                    }
+                    else if (first == "__preview__" && !string.IsNullOrEmpty(second))
+                    {
+                        if (_mainWindow is not null)
+                            await _mainWindow.OpenOwnedQuickPreviewAsync(second);
+                        else if (_searchWindow is not null)
+                            await _searchWindow.ShowDirectPreviewAsync(second);
+                    }
+                    else
+                    {
+                        await EnsureMainAndLocateAsync(first, second, null);
+                    }
+                });
             }
             catch (OperationCanceledException)
             {
@@ -199,7 +282,9 @@ public sealed record SpikeOptions(
     string? Recycle = null,
     string? SelfTest = null,
     string? Page = null,
-    string? SendToast = null)
+    string? SendToast = null,
+    string? SearchBar = null,
+    string? QuickPreview = null)
 {
     public bool UseSpike => Spike || Report is not null || Notify || Aumid is not null;
 
@@ -224,10 +309,18 @@ public sealed record SpikeOptions(
             var index = Array.IndexOf(args, name);
             return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
         }
+        string? OptionalValue(string name)
+        {
+            var index = Array.IndexOf(args, name);
+            if (index < 0)
+                return null;
+            return index + 1 < args.Length && !args[index + 1].StartsWith("--", StringComparison.Ordinal) ? args[index + 1] : "";
+        }
         return new SpikeOptions(
             Value("--open"), Value("--report"), args.Contains("--exit"), Value("--pipe"), args.Contains("--notify"),
             Value("--search"), Value("--design"), Value("--theme"), Value("--aumid"),
             args.Contains("--spike"), Value("--agent"), Value("--data"), Value("--recycle"),
-            Value("--selftest"), Value("--page"), Value("--send-toast"));
+            Value("--selftest"), Value("--page"), Value("--send-toast"),
+            OptionalValue("--search-bar"), Value("--quick-preview"));
     }
 }

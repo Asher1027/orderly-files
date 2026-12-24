@@ -77,6 +77,8 @@ public sealed class OperationEngine
     public string TemplatesFolder { get; }
     /// <summary>撤销恢复回原位置的路径通知：供自动监测把被用户撤回的文件加入排除清单，避免再次自动移走。</summary>
     public Action<IReadOnlyList<string>>? OnUndone { get; set; }
+    /// <summary>一条操作或撤销完成后的通知（第二个参数为是否撤销）：供全局搜索立即更新路径并给刚整理过的文件加分。</summary>
+    public Action<TaskRecord, bool>? OnTaskFinished { get; set; }
 
     /// <param name="dataDirectory">数据目录：操作日志、回收区清单和模板都在这里。</param>
     /// <param name="recycleLocator">回收区位置；不给时用每个磁盘根目录（测试时换成临时目录）。</param>
@@ -156,13 +158,13 @@ public sealed class OperationEngine
 
     /// <summary>把一批文件和文件夹移到 destination。同盘只是改位置，跨盘先复制核对再删源。</summary>
     public TaskRecord Move(IEnumerable<string> paths, string destination, Collision collision = Collision.KeepBoth,
-        Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null) =>
-        Transfer(OpKind.Move, paths, destination, collision, progress, control, phase);
+        Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null, string? origin = null) =>
+        Transfer(OpKind.Move, paths, destination, collision, progress, control, phase, origin);
 
     /// <summary>把一批文件和文件夹复制到 destination。副本先写成临时文件，核对内容后才出现在目标名称下。</summary>
     public TaskRecord Copy(IEnumerable<string> paths, string destination, Collision collision = Collision.KeepBoth,
         Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null) =>
-        Transfer(OpKind.Copy, paths, destination, collision, progress, control, phase);
+        Transfer(OpKind.Copy, paths, destination, collision, progress, control, phase, null);
 
     /// <summary>
     /// 执行一份确认过的整理预览（原位整理、整理到目标库，或分流规则跨多个目标库）。走同一套操作日志和撤销通道，
@@ -426,6 +428,8 @@ public sealed class OperationEngine
         }
         if (restoredPaths.Count > 0)
             OnUndone?.Invoke(restoredPaths);
+        if (restored > 0)
+            OnTaskFinished?.Invoke(record, true);
         return new UndoResult(restored, errors);
     }
 
@@ -582,6 +586,7 @@ public sealed class OperationEngine
         }
         record.Status = StatusOf(record);
         Store.Save(record);
+        OnTaskFinished?.Invoke(record, false);
         return record;
     }
 
@@ -705,7 +710,7 @@ public sealed class OperationEngine
     // ── 具体动作 ─────────────────────────────────────────────
 
     private TaskRecord Transfer(string kind, IEnumerable<string> paths, string destination, Collision collision,
-        Action<int, int, string>? progress, TaskControl? control, PhaseCallback? phase)
+        Action<int, int, string>? progress, TaskControl? control, PhaseCallback? phase, string? origin)
     {
         var folder = ExistingFolder(destination);
         var reserved = new HashSet<string>();
@@ -758,7 +763,7 @@ public sealed class OperationEngine
                 MoveEntry(record, index, item.Source, item.Target, phase);
             else
                 CopyEntry(record, index, item.Source, item.Target, phase);
-        }, progress, control);
+        }, progress, control, origin);
     }
 
     /// <summary>

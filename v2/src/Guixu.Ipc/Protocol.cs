@@ -83,7 +83,7 @@ public static class OpMethods
 
     public static bool IsMutation(string method) =>
         method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge
-            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or SuggestionMethods.Accept;
+            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or SuggestionMethods.Accept or BallMethods.Drop;
 }
 
 /// <summary>标签：查看和修改文件和文件夹的标签。改动只由后台服务写入。</summary>
@@ -137,6 +137,14 @@ public static class SessionMethods
 {
     public const string TabsGet = "session.tabs.get";
     public const string TabsSave = "session.tabs.save";
+}
+
+/// <summary>桌面悬浮球：查询投放区与最近文件、执行投放、显示/隐藏切换。</summary>
+public static class BallMethods
+{
+    public const string Status = "ball.status";
+    public const string Drop = "ball.drop";
+    public const string Toggle = "ball.toggle";
 }
 
 public sealed class TagRequest
@@ -283,6 +291,9 @@ public sealed class AutomationSettingsDto
     [JsonPropertyName("autoStart")] public bool AutoStart { get; set; }
     [JsonPropertyName("notificationsEnabled")] public bool NotificationsEnabled { get; set; } = true;
     [JsonPropertyName("doNotDisturb")] public bool DoNotDisturb { get; set; }
+    [JsonPropertyName("ballEnabled")] public bool BallEnabled { get; set; } = true;
+    [JsonPropertyName("inboxFolder")] public string InboxFolder { get; set; } = "";
+    [JsonPropertyName("searchHotkey")] public string SearchHotkey { get; set; } = "Alt+S";
     [JsonPropertyName("pausedUntilUtc")] public string? PausedUntilUtc { get; set; }
     [JsonPropertyName("dispatchRules")] public List<DispatchRuleDto> DispatchRules { get; set; } = [];
 }
@@ -314,6 +325,48 @@ public sealed class AutomationStatusReply
     [JsonPropertyName("templates")] public List<string> Templates { get; set; } = [];
     [JsonPropertyName("legacyAvailable")] public bool LegacyAvailable { get; set; }
     [JsonPropertyName("legacyPath")] public string? LegacyPath { get; set; }
+    [JsonPropertyName("ballVisible")] public bool BallVisible { get; set; }
+    [JsonPropertyName("searchHotkeyRegistered")] public bool SearchHotkeyRegistered { get; set; }
+    [JsonPropertyName("searchHotkeyConflict")] public bool SearchHotkeyConflict { get; set; }
+    [JsonPropertyName("searchHotkeyDisplay")] public string SearchHotkeyDisplay { get; set; } = "Alt+S";
+}
+
+public sealed class BallDropRequest
+{
+    [JsonPropertyName("paths")] public List<string> Paths { get; set; } = [];
+    /// <summary>auto、library 或 inbox。</summary>
+    [JsonPropertyName("zone")] public string Zone { get; set; } = "auto";
+    [JsonPropertyName("libraryId")] public string? LibraryId { get; set; }
+}
+
+public sealed class BallDropReply
+{
+    [JsonPropertyName("movedCount")] public int MovedCount { get; set; }
+    [JsonPropertyName("suggestedCount")] public int SuggestedCount { get; set; }
+    [JsonPropertyName("skippedCount")] public int SkippedCount { get; set; }
+    [JsonPropertyName("destinationCount")] public int DestinationCount { get; set; }
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
+    [JsonPropertyName("taskId")] public string? TaskId { get; set; }
+    [JsonPropertyName("needsConfirm")] public bool NeedsConfirm { get; set; }
+}
+
+public sealed class RecentOrganizedDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("folderName")] public string FolderName { get; set; } = "";
+    [JsonPropertyName("taskId")] public string TaskId { get; set; } = "";
+    [JsonPropertyName("time")] public string Time { get; set; } = "";
+}
+
+public sealed class BallStatusReply
+{
+    [JsonPropertyName("visible")] public bool Visible { get; set; }
+    [JsonPropertyName("pendingSuggestions")] public int PendingSuggestions { get; set; }
+    [JsonPropertyName("paused")] public bool Paused { get; set; }
+    [JsonPropertyName("inboxFolder")] public string InboxFolder { get; set; } = "";
+    [JsonPropertyName("recentLibraries")] public List<LibraryDto> RecentLibraries { get; set; } = [];
+    [JsonPropertyName("recentFiles")] public List<RecentOrganizedDto> RecentFiles { get; set; } = [];
 }
 
 public sealed class PauseRequest
@@ -509,9 +562,11 @@ public sealed class RecycleReply
 
 public sealed class SearchRequest
 {
-    /// <summary>搜索条里的原始输入，词和筛选写法都在里面。</summary>
+    /// <summary>搜索条里的原始输入，词和筛选写法都在里面；为空时返回最近打开或整理过的项目。</summary>
     [JsonPropertyName("text")] public string Text { get; set; } = "";
     [JsonPropertyName("limit")] public int Limit { get; set; } = 50;
+    /// <summary>可选：限定只在这个文件夹下搜索（主窗口 Ctrl+F 搜索当前文件夹）。</summary>
+    [JsonPropertyName("scopeFolder")] public string? ScopeFolder { get; set; }
 }
 
 public sealed class SearchHitDto
@@ -522,6 +577,8 @@ public sealed class SearchHitDto
     [JsonPropertyName("size")] public long Size { get; set; }
     /// <summary>修改时间，Unix 纪元起的纳秒数。</summary>
     [JsonPropertyName("mtime")] public long Mtime { get; set; }
+    /// <summary>是否为最近打开或最近整理过的项目。</summary>
+    [JsonPropertyName("recent")] public bool Recent { get; set; }
 }
 
 public sealed class SearchReply
@@ -546,6 +603,8 @@ public sealed class IndexStatus
     [JsonPropertyName("count")] public int Count { get; set; }
     [JsonPropertyName("memoryBytes")] public long MemoryBytes { get; set; }
     [JsonPropertyName("scanning")] public bool Scanning { get; set; }
+    /// <summary>最近一次完成索引扫描的 Unix 秒数。</summary>
+    [JsonPropertyName("lastScanned")] public double? LastScanned { get; set; }
     /// <summary>最近一次后台扫描的错误；没有时省略。</summary>
     [JsonPropertyName("error")] public string? Error { get; set; }
 }
@@ -600,6 +659,10 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(SuggestionsReply))]
 [JsonSerializable(typeof(SuggestionActionRequest))]
 [JsonSerializable(typeof(LegacyImportReply))]
+[JsonSerializable(typeof(BallDropRequest))]
+[JsonSerializable(typeof(BallDropReply))]
+[JsonSerializable(typeof(RecentOrganizedDto))]
+[JsonSerializable(typeof(BallStatusReply))]
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 public sealed partial class IpcJson : JsonSerializerContext
 {

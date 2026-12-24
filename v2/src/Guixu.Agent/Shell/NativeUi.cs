@@ -56,6 +56,24 @@ internal struct BlendFunction
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct TrackMouseEventOptions
+{
+    public uint Size, Flags;
+    public nint Window;
+    public uint HoverTime;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct MonitorInfoEx
+{
+    public uint Size;
+    public Rect Monitor;
+    public Rect Work;
+    public uint Flags;
+    public fixed char DeviceName[32];
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct FormatEtc
 {
     public ushort Format;
@@ -109,10 +127,15 @@ internal static class Iids
 internal static unsafe partial class Win32
 {
     public const uint WsPopup = 0x80000000;
+    public const uint CsDblClks = 0x0008;
     public const uint ExLayered = 0x80000, ExTopmost = 0x8, ExToolWindow = 0x80, ExNoActivate = 0x08000000;
-    public const uint WmDestroy = 0x2, WmClose = 0x10, WmNcHitTest = 0x84, WmTimer = 0x113, WmHotkey = 0x312, WmExitSizeMove = 0x232;
-    public const int HitCaption = 2, ShowNoActivate = 4;
+    public const uint WmDestroy = 0x2, WmActivate = 0x6, WmClose = 0x10, WmDisplayChange = 0x7E, WmNcHitTest = 0x84, WmKeyDown = 0x100, WmChar = 0x102, WmTimer = 0x113;
+    public const uint WmMouseMove = 0x200, WmLButtonDown = 0x201, WmLButtonUp = 0x202, WmLButtonDblClk = 0x203, WmRButtonUp = 0x205, WmExitSizeMove = 0x232, WmMouseLeave = 0x2A3, WmDpiChanged = 0x2E0, WmHotkey = 0x312;
+    public const int HitClient = 1, HitCaption = 2, ShowHide = 0, ShowNormal = 1, ShowNoActivate = 4;
     public const uint DropEffectNone = 0, DropEffectCopy = 1;
+    public const uint MonitorDefaultToNearest = 2;
+    public const uint TmeLeave = 2;
+    public const uint SwpNoSize = 0x0001, SwpNoZOrder = 0x0004, SwpNoActivate = 0x0010;
 
     [LibraryImport("user32.dll", SetLastError = true)] public static partial ushort RegisterClassExW(in WindowClass windowClass);
     [LibraryImport("user32.dll", SetLastError = true)] public static partial nint CreateWindowExW(uint exStyle, char* className, char* title, uint style, int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);
@@ -124,13 +147,26 @@ internal static unsafe partial class Win32
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool PostMessageW(nint window, uint message, nuint wParam, nint lParam);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool DestroyWindow(nint window);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool ShowWindow(nint window, int command);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetWindowPos(nint window, nint insertAfter, int x, int y, int cx, int cy, uint flags);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetForegroundWindow(nint window);
+    [LibraryImport("user32.dll")] public static partial nint GetForegroundWindow();
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool IsWindowVisible(nint window);
+    [LibraryImport("user32.dll")] public static partial int GetClassNameW(nint window, char* buffer, int maxCount);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool GetWindowRect(nint window, out Rect rect);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool GetCursorPos(out Point point);
+    [LibraryImport("user32.dll")] public static partial nint SetCapture(nint window);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool ReleaseCapture();
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool TrackMouseEvent(ref TrackMouseEventOptions options);
+    [LibraryImport("user32.dll")] public static partial nint MonitorFromPoint(Point point, uint flags);
+    [LibraryImport("user32.dll")] public static partial nint MonitorFromWindow(nint window, uint flags);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool GetMonitorInfoW(nint monitor, ref MonitorInfoEx info);
     [LibraryImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool UpdateLayeredWindow(nint window, nint screen, Point* position, Point* size, nint source, Point* sourcePoint, uint colorKey, in BlendFunction blend, uint flags);
     [LibraryImport("user32.dll")] public static partial nint GetDC(nint window);
     [LibraryImport("user32.dll")] public static partial int ReleaseDC(nint window, nint dc);
     [LibraryImport("user32.dll")] public static partial nint LoadCursorW(nint instance, nint name);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SystemParametersInfoW(uint action, uint parameter, out Rect rect, uint flags);
     [LibraryImport("user32.dll")] public static partial uint GetDpiForSystem();
+    [LibraryImport("user32.dll")] public static partial uint GetDpiForWindow(nint window);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetProcessDpiAwarenessContext(nint context);
     [LibraryImport("user32.dll")] public static partial nuint SetTimer(nint window, nuint id, uint milliseconds, nint callback);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool KillTimer(nint window, nuint id);
@@ -142,6 +178,10 @@ internal static unsafe partial class Win32
     [LibraryImport("gdi32.dll")] public static partial nint SelectObject(nint dc, nint handle);
     [LibraryImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool DeleteObject(nint handle);
     [LibraryImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool DeleteDC(nint dc);
+    [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial nint CreateFontW(int height, int width, int escapement, int orientation, int weight, uint italic, uint underline, uint strikeOut, uint charSet, uint outPrecision, uint clipPrecision, uint quality, uint pitchAndFamily, string faceName);
+    [LibraryImport("gdi32.dll")] public static partial int SetBkMode(nint dc, int mode);
+    [LibraryImport("gdi32.dll")] public static partial uint SetTextColor(nint dc, uint color);
+    [LibraryImport("user32.dll")] public static partial int DrawTextW(nint dc, char* text, int count, ref Rect rect, uint format);
     [LibraryImport("ole32.dll")] public static partial int OleInitialize(nint reserved);
     [LibraryImport("ole32.dll")] public static partial int RegisterDragDrop(nint window, nint dropTarget);
     [LibraryImport("ole32.dll")] public static partial int RevokeDragDrop(nint window);

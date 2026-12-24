@@ -1,4 +1,5 @@
 using Guixu.App.Design;
+using Guixu.Core;
 using Guixu.Ipc;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,9 +16,23 @@ public sealed partial class MainWindow
     {
         await LoadAutomationStatusAsync();
         var (indexStatus, _) = await _agent.CallAsync(Methods.IndexStatus, null, IpcJson.Default.IndexStatus);
+        _indexStatus = indexStatus;
+        UpdateStatus();
         var p = _ui.P;
         var settings = _autoStatus?.Settings ?? new AutomationSettingsDto();
         var panel = Ui.V(Space4);
+
+        // 0. 全局热键冲突提示
+        if (_autoStatus?.SearchHotkeyConflict == true)
+        {
+            var conflictBanner = _ui.Card(Ui.Columns("auto,*", Space3,
+                _ui.Icon(Glyph.Warning, 20, p.Warning),
+                Ui.V(2,
+                    _ui.Text($"全局搜索热键“{_autoStatus.SearchHotkeyDisplay}”已被其他程序占用", bold: true),
+                    _ui.Caption("请在下方“悬浮球与全局快速搜索”中一键切换为 Alt+Q 或 Ctrl+Alt+空格。"))), Space4);
+            conflictBanner.Background = Ui.Brush(Ui.Tint(p.Warning, 0x1E));
+            panel.Children.Add(conflictBanner);
+        }
 
         // 1. 1.4.0 旧版数据发现与导入
         if (_autoStatus?.LegacyAvailable == true)
@@ -80,12 +95,82 @@ public sealed partial class MainWindow
             Ui.Columns("*,*", Space4, notifyEnable, dndToggle),
             saveResident), Space4));
 
+        // 2.5 桌面悬浮球与全局快速搜索热键
+        var ballToggle = new ToggleSwitch
+        {
+            Header = "桌面悬浮球",
+            OffContent = "已关闭（仍可通过主窗口拖入分类）",
+            OnContent = "开启（贴边半隐藏、拖入展开四投放区、全屏游戏/演示时自动隐藏）",
+            IsOn = settings.BallEnabled,
+        };
+        var inboxBox = new TextBox
+        {
+            Header = "悬浮球“收集箱（稍后处理）”路径",
+            Text = settings.InboxFolder,
+            PlaceholderText = @"留空默认使用 下载\收集箱",
+        };
+        var hotkeyBox = new TextBox
+        {
+            Header = "全局快速搜索热键（禁用 Ctrl+空格，避免与中文输入法冲突）",
+            Text = settings.SearchHotkey,
+            Width = 220,
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        var presetRow = Ui.H(Space2);
+        foreach (var preset in HotkeyParser.Presets)
+        {
+            var code = preset;
+            var btn = _ui.Subtle(HotkeyParser.DisplayText(code));
+            btn.Click += (_, _) => hotkeyBox.Text = code;
+            presetRow.Children.Add(btn);
+        }
+        var openSearchNow = _ui.Secondary("立即唤起搜索条", Glyph.Search);
+        openSearchNow.Click += async (_, _) => await OpenOwnedSearchWindowAsync("");
+        presetRow.Children.Add(openSearchNow);
+
+        var hotkeyStateLabel = _autoStatus?.SearchHotkeyConflict == true
+            ? _ui.Caption($"当前状态：{_autoStatus.SearchHotkeyDisplay} 注册失败（被其他程序占用），请改选上方其他组合并保存。", p.Warning)
+            : _ui.Caption($"当前状态：{_autoStatus?.SearchHotkeyDisplay ?? HotkeyParser.DisplayText(settings.SearchHotkey)} 已就绪。说明：受 Windows 权限隔离限制，以管理员权限运行的程序拖出的文件无法投放到普通权限悬浮球。");
+
+        var saveBallAndHotkey = _ui.Primary("保存悬浮球与热键设置", Glyph.Accept);
+        saveBallAndHotkey.Click += async (_, _) =>
+        {
+            if (!HotkeyParser.TryParse(hotkeyBox.Text, out var parsed, out var hkErr))
+            {
+                ShowToast(hkErr!, warning: true);
+                return;
+            }
+            settings.BallEnabled = ballToggle.IsOn;
+            settings.InboxFolder = inboxBox.Text.Trim();
+            settings.SearchHotkey = parsed.Canonical;
+            if (await SaveAutomationSettingsAsync(settings))
+            {
+                ShowToast(_autoStatus?.SearchHotkeyConflict == true
+                    ? $"已保存，但 {parsed.Display} 仍被其他程序占用，请换一个组合。"
+                    : $"已保存悬浮球与全局搜索热键（{parsed.Display}）",
+                    warning: _autoStatus?.SearchHotkeyConflict == true);
+                await ShowPageAsync("settings");
+            }
+        };
+        panel.Children.Add(_ui.Card(Ui.V(Space3,
+            _ui.Subtitle("桌面悬浮球与全局快速搜索"),
+            ballToggle,
+            inboxBox,
+            hotkeyBox,
+            presetRow,
+            hotkeyStateLabel,
+            saveBallAndHotkey), Space4));
+
         // 3. 全局搜索索引范围管理
         var indexPanel = Ui.V(Space2, _ui.Subtitle("全局快速搜索索引"));
         if (indexStatus is not null)
         {
             var mb = indexStatus.MemoryBytes / 1048576.0;
-            indexPanel.Children.Add(_ui.Caption($"当前已索引 {indexStatus.Count:N0} 个项目，内存表占用 {mb:F1} MB" + (indexStatus.Scanning ? " · 正在后台扫描…" : "")));
+            var lastTime = indexStatus.LastScanned is { } scannedUnix
+                ? $" · 最后更新 {DateTimeOffset.FromUnixTimeSeconds((long)scannedUnix).ToLocalTime():yyyy-MM-dd HH:mm:ss}"
+                : "";
+            indexPanel.Children.Add(_ui.Caption($"当前已索引 {indexStatus.Count:N0} 个项目，内存表占用 {mb:F1} MB{lastTime}" + (indexStatus.Scanning ? " · 正在后台扫描…" : "")));
+            indexPanel.Children.Add(_ui.Caption("系统目录（Windows、Program Files、AppData、回收站等）在全盘索引时默认自动排除。"));
             foreach (var root in indexStatus.Roots)
             {
                 var path = root;
@@ -120,6 +205,25 @@ public sealed partial class MainWindow
             await ShowPageAsync("settings");
         };
         indexPanel.Children.Add(Ui.H(Space2, newRootBox, addRoot, rescan));
+        if (_drives.Count > 0)
+        {
+            var driveRow = Ui.H(Space2, _ui.Caption("快速扩大范围："));
+            foreach (var d in _drives)
+            {
+                var drivePath = d.Path;
+                if (indexStatus?.Roots.Any(r => Same(r, drivePath)) == true)
+                    continue;
+                var addDrive = _ui.Subtle($"索引整个 {drivePath.TrimEnd('\\')}", Glyph.Add);
+                addDrive.Click += async (_, _) =>
+                {
+                    await _agent.CallAsync(Methods.IndexAddRoot, IpcJson.Element(new PathRequest { Path = drivePath }, IpcJson.Default.PathRequest), IpcJson.Default.IndexStatus);
+                    ShowToast($"已将 {drivePath} 加入全局索引并在后台扫描");
+                    await ShowPageAsync("settings");
+                };
+                driveRow.Children.Add(addDrive);
+            }
+            indexPanel.Children.Add(driveRow);
+        }
         panel.Children.Add(_ui.Card(indexPanel, Space4));
 
         // 4. 手动导入 1.4.0 便携版数据

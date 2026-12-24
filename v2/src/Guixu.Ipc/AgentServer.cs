@@ -8,15 +8,58 @@ namespace Guixu.Ipc;
 /// 后台服务的管道服务端。它持有唯一的操作引擎；界面进程的所有改动请求都从这里进入。
 /// 请求分三类：握手与退出、全局搜索、文件操作（op.* 与 recycle.*，改动磁盘的一次只执行一个）。
 /// </summary>
-public sealed class AgentServer(Organizer organizer, string pipeName, string version, int recovered, IndexHost? index = null, OperationEngine? operations = null,
-    Favorites? favorites = null, FileTags? tags = null, Registry? registry = null, TabSession? tabs = null,
-    AutomationEngine? automation = null, Action<bool>? onAutoStartChanged = null, string? dataDirectory = null)
+public sealed class AgentServer
 {
+    private readonly Organizer organizer;
+    private readonly string version;
+    private readonly int recovered;
+    private readonly IndexHost? index;
+    private readonly OperationEngine? operations;
+    private readonly Favorites? favorites;
+    private readonly FileTags? tags;
+    private readonly Registry? registry;
+    private readonly TabSession? tabs;
+    private readonly AutomationEngine? automation;
+    private readonly Action<bool>? onAutoStartChanged;
+    private readonly string? dataDirectory;
+    private readonly Action<bool>? onBallSettingChanged;
+    private readonly Func<bool>? isBallVisible;
+    private readonly Action<string>? onHotkeyChanged;
+    private readonly Func<(bool Registered, bool Conflict)>? hotkeyState;
+
     private readonly CancellationTokenSource _stop = new();
     // 改动磁盘的请求一次只执行一个：多个界面窗口同时操作同一批文件时不会互相踩到。
     private readonly SemaphoreSlim _mutation = new(1, 1);
 
-    public string PipeName { get; } = pipeName;
+    public string PipeName { get; }
+
+    public AgentServer(Organizer organizer, string pipeName, string version, int recovered, IndexHost? index = null, OperationEngine? operations = null,
+        Favorites? favorites = null, FileTags? tags = null, Registry? registry = null, TabSession? tabs = null,
+        AutomationEngine? automation = null, Action<bool>? onAutoStartChanged = null, string? dataDirectory = null,
+        Action<bool>? onBallSettingChanged = null, Func<bool>? isBallVisible = null,
+        Action<string>? onHotkeyChanged = null, Func<(bool Registered, bool Conflict)>? hotkeyState = null)
+    {
+        this.organizer = organizer;
+        PipeName = pipeName;
+        this.version = version;
+        this.recovered = recovered;
+        this.index = index;
+        this.operations = operations;
+        this.favorites = favorites;
+        this.tags = tags;
+        this.registry = registry;
+        this.tabs = tabs;
+        this.automation = automation;
+        this.onAutoStartChanged = onAutoStartChanged;
+        this.dataDirectory = dataDirectory;
+        this.onBallSettingChanged = onBallSettingChanged;
+        this.isBallVisible = isBallVisible;
+        this.onHotkeyChanged = onHotkeyChanged;
+        this.hotkeyState = hotkeyState;
+
+        if (operations is not null && index is not null)
+            operations.OnTaskFinished += index.SyncTask;
+    }
 
     public void Stop() => _stop.Cancel();
 
@@ -115,6 +158,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 _ when request.Method.StartsWith("automation.", StringComparison.Ordinal) => HandleAutomation(request),
                 _ when request.Method.StartsWith("suggestions.", StringComparison.Ordinal) => HandleSuggestions(request),
                 _ when request.Method.StartsWith("session.", StringComparison.Ordinal) => HandleSession(request),
+                _ when request.Method.StartsWith("ball.", StringComparison.Ordinal) => HandleBall(request),
                 _ => request.Fail($"未知请求：{request.Method}"),
             };
         }
@@ -497,6 +541,13 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                     AutoStart = dto.AutoStart,
                     NotificationsEnabled = dto.NotificationsEnabled,
                     DoNotDisturb = dto.DoNotDisturb,
+                    BallEnabled = dto.BallEnabled,
+                    InboxFolder = string.IsNullOrWhiteSpace(dto.InboxFolder) ? null : dto.InboxFolder.Trim(),
+                    SearchHotkey = string.IsNullOrWhiteSpace(dto.SearchHotkey) ? HotkeyParser.DefaultHotkey : dto.SearchHotkey.Trim(),
+                    IndexInitialized = current.IndexInitialized,
+                    RecentLibraryIds = current.RecentLibraryIds,
+                    BallPlacements = current.BallPlacements,
+                    BallLastMonitor = current.BallLastMonitor,
                     PausedUntilUtc = dto.PausedUntilUtc,
                     DownloadExcluded = current.DownloadExcluded,
                     DispatchRules = [.. dto.DispatchRules.Select(r => new DispatchRule
@@ -508,6 +559,9 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 };
                 automation.SettingsStore.Save(updated);
                 onAutoStartChanged?.Invoke(updated.AutoStart);
+                onBallSettingChanged?.Invoke(updated.BallEnabled);
+                if (!string.Equals(current.SearchHotkey, updated.SearchHotkey, StringComparison.OrdinalIgnoreCase))
+                    onHotkeyChanged?.Invoke(updated.SearchHotkey);
                 automation.Reload();
                 return ReplyAutomation();
             case AutomationMethods.Pause:
@@ -594,6 +648,7 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
             var legacyPath = LegacyImport.DefaultSource;
             var marker = dataDirectory is null ? null : Path.Combine(dataDirectory, LegacyImport.MarkerName);
             var legacyAvailable = (marker is null || !File.Exists(marker)) && LegacyImport.LooksLikeLegacyData(legacyPath);
+            var hk = hotkeyState?.Invoke() ?? (true, false);
             return request.Reply(IpcJson.Element(new AutomationStatusReply
             {
                 Settings = new AutomationSettingsDto
@@ -607,6 +662,9 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                     AutoStart = settings.AutoStart,
                     NotificationsEnabled = settings.NotificationsEnabled,
                     DoNotDisturb = settings.DoNotDisturb,
+                    BallEnabled = settings.BallEnabled,
+                    InboxFolder = settings.ResolvedInboxFolder(),
+                    SearchHotkey = settings.SearchHotkey,
                     PausedUntilUtc = settings.PausedUntilUtc,
                     DispatchRules = [.. rules.Select(r => new DispatchRuleDto
                     {
@@ -628,6 +686,10 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
                 Templates = [.. ManagedRules.Templates.Keys],
                 LegacyAvailable = legacyAvailable,
                 LegacyPath = legacyAvailable ? legacyPath : null,
+                BallVisible = isBallVisible?.Invoke() ?? settings.BallEnabled,
+                SearchHotkeyRegistered = hk.Registered,
+                SearchHotkeyConflict = hk.Conflict,
+                SearchHotkeyDisplay = HotkeyParser.DisplayText(settings.SearchHotkey),
             }, IpcJson.Default.AutomationStatusReply));
         }
     }
@@ -740,6 +802,60 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
         }
     }
 
+    private IpcMessage HandleBall(IpcMessage request)
+    {
+        if (automation is null)
+            return request.Fail("后台服务没有启用自动化与悬浮球模块。");
+        switch (request.Method)
+        {
+            case BallMethods.Status:
+                return ReplyBallStatus();
+            case BallMethods.Toggle:
+                var s = automation.SettingsStore.Load();
+                s.BallEnabled = !(isBallVisible?.Invoke() ?? s.BallEnabled);
+                automation.SettingsStore.Save(s);
+                onBallSettingChanged?.Invoke(s.BallEnabled);
+                return ReplyBallStatus();
+            case BallMethods.Drop:
+                var drop = request.Payload?.Deserialize(IpcJson.Default.BallDropRequest) ?? new BallDropRequest();
+                var outcome = automation.ExecuteBallDrop(drop.Paths, drop.Zone, drop.LibraryId);
+                return request.Reply(IpcJson.Element(new BallDropReply
+                {
+                    MovedCount = outcome.MovedCount,
+                    SuggestedCount = outcome.SuggestedCount,
+                    SkippedCount = outcome.SkippedCount,
+                    DestinationCount = outcome.DestinationCount,
+                    Summary = outcome.Summary,
+                    TaskId = outcome.TaskId,
+                    NeedsConfirm = outcome.NeedsConfirm,
+                }, IpcJson.Default.BallDropReply));
+            default:
+                return request.Fail($"未知请求：{request.Method}");
+        }
+
+        IpcMessage ReplyBallStatus()
+        {
+            var settings = automation.SettingsStore.Load();
+            var libs = settings.RecentLibraries(automation.Registry.Profiles, 2);
+            var recents = automation.RecentOrganizedFiles(5);
+            return request.Reply(IpcJson.Element(new BallStatusReply
+            {
+                Visible = isBallVisible?.Invoke() ?? settings.BallEnabled,
+                PendingSuggestions = automation.Suggestions.PendingCount(),
+                Paused = settings.IsPaused(DateTimeOffset.UtcNow),
+                InboxFolder = settings.ResolvedInboxFolder(),
+                RecentLibraries = [.. libs.Select(p => new LibraryDto
+                {
+                    Id = p.Id, Name = p.Name, Path = p.Path, Standard = p.Standard, Fallback = p.Fallback, Hosting = p.Hosting ?? "index_only", Rules = p.Rules.Count,
+                })],
+                RecentFiles = [.. recents.Select(r => new RecentOrganizedDto
+                {
+                    Path = r.Path, Name = r.Name, FolderName = r.FolderName, TaskId = r.TaskId, Time = r.Time,
+                })],
+            }, IpcJson.Default.BallStatusReply));
+        }
+    }
+
     private static OpReply ReplyFor(OperationEngine operations, TaskRecord record) => new()
     {
         TaskId = record.Id, Kind = record.Kind ?? "", Status = record.Status ?? "", Message = OpSummary.Describe(record),
@@ -760,10 +876,13 @@ public sealed class AgentServer(Organizer organizer, string pipeName, string ver
             case Methods.Search:
                 var search = request.Payload?.Deserialize(IpcJson.Default.SearchRequest) ?? new SearchRequest();
                 var clock = System.Diagnostics.Stopwatch.StartNew();
-                var page = index.Index.Search(search.Text, Math.Clamp(search.Limit, 1, 500));
+                var page = index.Index.Search(search.Text, Math.Clamp(search.Limit, 1, 500), scopeFolder: search.ScopeFolder);
                 return request.Reply(IpcJson.Element(new SearchReply
                 {
-                    Hits = [.. page.Hits.Select(hit => new SearchHitDto { Path = hit.Path, Name = hit.Name, Folder = hit.IsFolder, Size = hit.Size, Mtime = hit.MtimeNs })],
+                    Hits = [.. page.Hits.Select(hit => new SearchHitDto
+                    {
+                        Path = hit.Path, Name = hit.Name, Folder = hit.IsFolder, Size = hit.Size, Mtime = hit.MtimeNs, Recent = hit.IsRecent,
+                    })],
                     Total = page.Total, Note = page.Note, Micros = (long)clock.Elapsed.TotalMicroseconds,
                 }, IpcJson.Default.SearchReply));
             case Methods.SearchUsed:

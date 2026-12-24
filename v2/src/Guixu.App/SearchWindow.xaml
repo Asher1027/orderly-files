@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Guixu.App.SearchWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="归序快速搜索">
+    <Window.SystemBackdrop>
+        <MicaBackdrop />
+    </Window.SystemBackdrop>
+
+    <Grid x:Name="Root" Background="{ThemeResource GxSurfaceRaisedBrush}" Padding="10,10,10,8">
+        <Grid x:Name="SearchShell" RowDefinitions="52,1,*,1,30">
+            <!-- 搜索与命令输入行：左侧放大镜、中间无边框输入框、右侧实时识别的筛选标签 -->
+            <Grid Padding="12,0,12,0" ColumnSpacing="10" ColumnDefinitions="Auto,*,Auto">
+                <ContentPresenter x:Name="SearchIconSlot" VerticalAlignment="Center" />
+                <TextBox x:Name="QueryBox" Grid.Column="1" FontSize="17" BorderThickness="0" Background="Transparent"
+                         VerticalAlignment="Center" Padding="0,6,0,0"
+                         PlaceholderText="搜索名称、拼音（ht → 合同）、.pdf 本月，或输入命令如 整理下载"
+                         TextChanged="OnQueryTextChanged" PreviewKeyDown="OnQueryPreviewKeyDown" />
+                <StackPanel x:Name="FilterChips" Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" />
+            </Grid>
+
+            <Border Grid.Row="1" Background="{ThemeResource GxStrokeBrush}" />
+
+            <!-- 结果列表：命令项 + 文件/文件夹结果，支持直接拖出到其他程序 -->
+            <Grid Grid.Row="2" Padding="0,4,0,4">
+                <ListView x:Name="ResultList"
+                          SelectionMode="Single"
+                          CanDragItems="True"
+                          DragItemsStarting="OnDragItemsStarting"
+                          DoubleTapped="OnResultDoubleTapped"
+                          SelectionChanged="OnResultSelectionChanged">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                            <Setter Property="MinHeight" Value="50" />
+                            <Setter Property="Padding" Value="10,0,10,0" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+                <TextBlock x:Name="EmptyStateText" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"
+                           FontSize="13" Foreground="{ThemeResource GxTextTertiaryBrush}" />
+            </Grid>
+
+            <Border Grid.Row="3" Background="{ThemeResource GxStrokeBrush}" />
+
+            <!-- 底部信息与快捷键提示 -->
+            <Grid Grid.Row="4" Padding="12,0,12,0" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <TextBlock x:Name="SummaryText" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                           Foreground="{ThemeResource GxTextSecondaryBrush}" />
+                <TextBlock Grid.Column="1" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource GxTextTertiaryBrush}"
+                           Text="回车 打开 · Ctrl+回车 定位 · ↓+空格 预览 · Ctrl+C 复制路径" />
+            </Grid>
+        </Grid>
+
+        <!-- 空格键快速预览浮层：在搜索条与悬浮球预览模式下同样可用 -->
+        <Grid x:Name="QuickPreviewHost" Visibility="Collapsed">
+            <Border Background="{ThemeResource GxSurfaceRaisedBrush}" CornerRadius="8" BorderThickness="1"
+                    BorderBrush="{ThemeResource GxStrokeBrush}">
+                <ContentPresenter x:Name="QuickPreviewSlot" />
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

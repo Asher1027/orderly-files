@@ -26,8 +26,8 @@ namespace Guixu.App;
 /// </summary>
 public sealed partial class MainWindow : Window
 {
-    /// <summary>浏览历史里的一步：一个文件夹、一次搜索，或按某个标签筛选。</summary>
-    private sealed record Location(string? Folder, string? Query, string? Tag = null);
+    /// <summary>浏览历史里的一步：一个文件夹、一次搜索（可限定范围），或按某个标签筛选。</summary>
+    private sealed record Location(string? Folder, string? Query, string? Tag = null, string? SearchScope = null);
 
     private readonly SpikeOptions _options;
     private readonly AgentLink _agent;
@@ -47,6 +47,10 @@ public sealed partial class MainWindow : Window
     private bool _showHidden;
     private List<Places.Drive> _drives = [];
     private int _previewVersion;
+    private bool _searchGlobal = true;
+    private string _lastBrowsedFolder = "";
+    private IndexStatus? _indexStatus;
+    private SearchWindow? _ownedSearchWindow;
 
     public MainWindow(SpikeOptions options)
     {
@@ -84,7 +88,11 @@ public sealed partial class MainWindow : Window
             }
         };
         AppWindow.Closing += OnAppWindowClosing;
-        Closed += (_, _) => _watcher?.Dispose();
+        Closed += (_, _) =>
+        {
+            _watcher?.Dispose();
+            _ownedSearchWindow?.Close();
+        };
     }
 
     private bool _allowClose;
@@ -128,15 +136,38 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    internal async Task HandleExternalActivationAsync(string? openFolder, string? page)
+    internal async Task HandleExternalActivationAsync(string? openFolder, string? page, string? selectPath = null)
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         ShowWindow(hwnd, 9);   // SW_RESTORE
-        SetForegroundWindow(hwnd);
+        if (_options.SelfTest is null)
+            SetForegroundWindow(hwnd);
         if (!string.IsNullOrWhiteSpace(page))
+        {
             await ShowPageAsync(page);
+        }
         else if (!string.IsNullOrWhiteSpace(openFolder) && Directory.Exists(openFolder))
+        {
+            ClosePage();
             await NavigateAsync(new Location(openFolder, null));
+            if (!string.IsNullOrWhiteSpace(selectPath))
+                SelectPaths([selectPath]);
+        }
+    }
+
+    internal SearchWindow EnsureOwnedSearchWindow() =>
+        _ownedSearchWindow ??= new SearchWindow(_options, _agent, HandleExternalActivationAsync);
+
+    internal async Task OpenOwnedSearchWindowAsync(string? query = null)
+    {
+        var win = EnsureOwnedSearchWindow();
+        await win.ShowSearchAsync(query, activate: _options.SelfTest is null);
+    }
+
+    internal async Task OpenOwnedQuickPreviewAsync(string filePath)
+    {
+        var win = EnsureOwnedSearchWindow();
+        await win.ShowDirectPreviewAsync(filePath, activate: _options.SelfTest is null);
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -151,10 +182,14 @@ public sealed partial class MainWindow : Window
         await LoadLibrariesAsync();
         await LoadTagSummaryAsync();
         await LoadAutomationStatusAsync();
+        _indexStatus = (await _agent.CallAsync(Methods.IndexStatus, null, IpcJson.Default.IndexStatus)).Value;
         await UpdateRecycleSizeAsync();
         await OpenInitialTabsAsync();
         if (_options.Page is { Length: > 0 } initialPage)
             await ShowPageAsync(initialPage);
+        if (_options.SelfTest is null && _autoStatus is { SearchHotkeyConflict: true })
+            ShowToast($"全局搜索热键 {_autoStatus.SearchHotkeyDisplay} 已被其他程序占用，可在“设置”中更换。", warning: true);
+        UpdateStatus();
         FileList.Focus(FocusState.Programmatic);
         if (_options.SelfTest is { } report)
             await SelfTestAsync(report);
@@ -244,7 +279,7 @@ public sealed partial class MainWindow : Window
         EndRename();
         CloseQuickPreview();
         return target.Tag is { } tag ? await LoadTagViewAsync(tag)
-            : target.Query is { } query ? await LoadSearchAsync(query)
+            : target.Query is { } query ? await LoadSearchAsync(query, target.SearchScope)
             : await LoadFolderAsync(target.Folder!);
     }
 
@@ -261,20 +296,30 @@ public sealed partial class MainWindow : Window
             return false;
         }
         _folder = folder;
+        _lastBrowsedFolder = folder;
         _activeTag = "";
         SetEntries(rows);
         Watch(folder);
         SetCrumbs(folder);
         SearchBox.Text = "";
+        UpdateSearchPlaceholder();
         Title = $"{DisplayName(folder)} - 归序";
         await LoadFolderTagsAsync(folder);
         return true;
     }
 
-    /// <summary>全局搜索：界面进程不碰索引，只把输入发给后台服务，再把结果画出来。</summary>
-    private async Task<bool> LoadSearchAsync(string query)
+    private void UpdateSearchPlaceholder()
     {
-        var request = IpcJson.Element(new SearchRequest { Text = query, Limit = 500 }, IpcJson.Default.SearchRequest);
+        var scope = _folder.Length > 0 ? _folder : _lastBrowsedFolder;
+        SearchBox.PlaceholderText = !_searchGlobal && scope.Length > 0
+            ? $"在“{DisplayName(scope)}”中搜索（Ctrl+Shift+F 搜全部）"
+            : "全局搜索名称、拼音或 #标签（Ctrl+F 搜当前）";
+    }
+
+    /// <summary>窗口内搜索：与全局快速搜索共用同一索引；支持限定当前文件夹（Ctrl+F）或搜索全部范围（Ctrl+Shift+F）。</summary>
+    private async Task<bool> LoadSearchAsync(string query, string? scopeFolder = null)
+    {
+        var request = IpcJson.Element(new SearchRequest { Text = query, Limit = 500, ScopeFolder = scopeFolder }, IpcJson.Default.SearchRequest);
         var (reply, error) = await _agent.CallAsync(Methods.Search, request, IpcJson.Default.SearchReply);
         if (reply is null)
         {
@@ -285,12 +330,16 @@ public sealed partial class MainWindow : Window
         _activeTag = "";
         _watcher?.Dispose();
         _watcher = null;
-        _searchNote = $"搜索“{query}”：共 {reply.Total:N0} 个结果"
+        var scopeLabel = string.IsNullOrWhiteSpace(scopeFolder) ? "全局搜索" : $"在“{DisplayName(scopeFolder)}”中搜索";
+        _searchNote = $"{scopeLabel}“{query}”：共 {reply.Total:N0} 个结果"
             + (reply.Hits.Count < reply.Total ? $"，显示前 {reply.Hits.Count} 个" : "")
             + (reply.Note is null ? "" : " · " + reply.Note);
         SetEntries([.. reply.Hits.Select(hit => new Entry(hit.Path, hit.Name, hit.Folder, hit.Size, DateTime.UnixEpoch.AddTicks(hit.Mtime / 100).ToLocalTime()))]);
-        Crumbs.ItemsSource = new List<Crumb> { new($"搜索“{query}”", "") };
+        Crumbs.ItemsSource = string.IsNullOrWhiteSpace(scopeFolder)
+            ? new List<Crumb> { new($"搜索“{query}”", "") }
+            : new List<Crumb> { new(DisplayName(scopeFolder), scopeFolder), new($"搜索“{query}”", "") };
         SearchBox.Text = query;
+        UpdateSearchPlaceholder();
         Title = $"搜索“{query}” - 归序";
         return true;
     }
@@ -657,7 +706,10 @@ public sealed partial class MainWindow : Window
         else if (e.Key == VirtualKey.Enter && SearchBox.Text.Trim() is { Length: > 0 } text)
         {
             e.Handled = true;
-            await NavigateAsync(new Location(null, text));
+            var scope = !_searchGlobal ? (_folder.Length > 0 ? _folder : _lastBrowsedFolder) : null;
+            if (string.IsNullOrWhiteSpace(scope))
+                scope = null;
+            await NavigateAsync(new Location(null, text, SearchScope: scope));
             FileList.Focus(FocusState.Programmatic);
         }
     }
@@ -707,6 +759,10 @@ public sealed partial class MainWindow : Window
         if (ctrl && e.Key is VirtualKey.F or VirtualKey.E)
         {
             e.Handled = true;
+            // Ctrl+F 搜索当前文件夹，Ctrl+Shift+F（或 Ctrl+E）搜索全部索引范围
+            var activeScope = _folder.Length > 0 ? _folder : _lastBrowsedFolder;
+            _searchGlobal = e.Key == VirtualKey.E || Down(VirtualKey.Shift) || activeScope.Length == 0;
+            UpdateSearchPlaceholder();
             SearchBox.Focus(FocusState.Keyboard);
             SearchBox.SelectAll();
             return;
@@ -800,10 +856,20 @@ public sealed partial class MainWindow : Window
             if (bytes > 0)
                 text += " · " + Format.Size(bytes);
         }
+        var statusParts = new List<string>();
         if (_autoStatus is { } auto && (auto.Settings.DownloadWatchEnabled || auto.Watches.Any(w => w.Enabled) || _libraries.Any(l => l.Hosting is "suggest" or "auto")))
+            statusParts.Add(auto.Paused ? "自动整理已暂停" : "✓ 自动整理已开启");
+        if (_indexStatus is { } idx && (idx.Count > 0 || idx.Scanning))
         {
-            AgentText.Text = auto.Paused ? "自动整理已暂停" : "✓ 自动整理已开启";
+            if (idx.Scanning)
+                statusParts.Add($"正在更新索引（{idx.Count:N0} 项）");
+            else if (idx.LastScanned is { } ts)
+                statusParts.Add($"索引 {idx.Count:N0} 项 · 更新于 {DateTimeOffset.FromUnixTimeSeconds((long)ts).ToLocalTime():HH:mm}");
+            else
+                statusParts.Add($"索引 {idx.Count:N0} 项");
         }
+        if (statusParts.Count > 0)
+            AgentText.Text = string.Join(" · ", statusParts);
         StatusText.Text = text;
     }
 

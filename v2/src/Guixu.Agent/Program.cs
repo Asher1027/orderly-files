@@ -30,8 +30,7 @@ string? Option(string name)
     return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
 }
 
-if (args.Contains("--ball") || args.Contains("--ball-selftest"))
-    Win32.SetProcessDpiAwarenessContext(-4);
+Win32.SetProcessDpiAwarenessContext(-4);
 
 if (Option("--ball-selftest") is { } probeFile)
     return BallSelfTest.Run(probeFile);
@@ -193,12 +192,140 @@ using (instance)
     var pipeSuffix = Option("--pipe");
     var settle = double.TryParse(Option("--settle"), System.Globalization.CultureInfo.InvariantCulture, out var givenSettle) ? givenSettle : 4.0;
     AgentServer? server = null;
+    FloatingBall? ball = null;
+    TrayHost? tray = null;
+    HotkeyHost? hotkeyHost = null;
+
     using var automation = new AutomationEngine(
         dataDirectory,
         operations,
         registry,
         exclusive: work => server is null ? work() : server.Exclusive(work),
         settleSeconds: settle);
+
+    void OpenUiFromAgent(string? extraArgs)
+    {
+        string? page = null;
+        if (extraArgs is not null && extraArgs.StartsWith("--page ", StringComparison.Ordinal))
+            page = extraArgs["--page ".Length..].Trim();
+        NotificationSender.ActivateUi(null, page, extraArgs);
+    }
+
+    void OpenSearchFromAgent(string? initialQuery)
+    {
+        var cli = string.IsNullOrEmpty(initialQuery) ? "--search-bar" : $"--search-bar \"{initialQuery.Replace("\"", "")}\"";
+        NotificationSender.ActivateUi("__search__", initialQuery ?? "", cli);
+    }
+
+    void OpenQuickPreviewFromAgent(string filePath)
+    {
+        NotificationSender.ActivateUi("__preview__", filePath, $"--quick-preview \"{filePath}\"");
+    }
+
+    void StartBall()
+    {
+        if (ball is not null)
+            return;
+        var host = new FloatingBallHost
+        {
+            ExecuteDrop = (paths, zone, libId) => automation.ExecuteBallDrop(paths, zone, libId),
+            UndoTask = taskId =>
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(taskId) && operations.Find(taskId) is { } target)
+                        return server!.Exclusive(() => operations.Undo(target)).Restored > 0;
+                    return server!.Exclusive(operations.UndoLatest).Restored > 0;
+                }
+                catch
+                {
+                    return false;
+                }
+            },
+            PendingCount = () => automation.Suggestions.PendingCount(),
+            IsPaused = () => automation.SettingsStore.Load().IsPaused(DateTimeOffset.UtcNow),
+            TogglePause = () =>
+            {
+                var s = automation.SettingsStore.Load();
+                s.PausedUntilUtc = s.IsPaused(DateTimeOffset.UtcNow) ? null : DateTimeOffset.UtcNow.AddHours(1).ToString("O");
+                automation.SettingsStore.Save(s);
+                tray?.RefreshTooltip();
+                ball?.Refresh();
+            },
+            RecentLibraries = () => [.. automation.SettingsStore.Load().RecentLibraries(registry.Profiles, 2).Select(p => (p.Id, p.Name))],
+            RecentFiles = () => automation.RecentOrganizedFiles(5),
+            OpenUi = OpenUiFromAgent,
+            OpenSearchBar = OpenSearchFromAgent,
+            OpenQuickPreview = OpenQuickPreviewFromAgent,
+            LoadPlacements = () =>
+            {
+                var s = automation.SettingsStore.Load();
+                return (s.BallPlacements, s.BallLastMonitor);
+            },
+            SavePlacement = (monitor, placement) =>
+            {
+                var s = automation.SettingsStore.Load();
+                s.BallPlacements[monitor] = placement;
+                s.BallLastMonitor = monitor;
+                automation.SettingsStore.Save(s);
+            },
+        };
+        ball = new FloatingBall(host);
+        var thread = new Thread(() => ball.Run()) { IsBackground = true, Name = "GuixuFloatingBall" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    void SetBallEnabled(bool enabled)
+    {
+        if (enabled)
+        {
+            StartBall();
+        }
+        else if (ball is not null)
+        {
+            ball.Close();
+            ball = null;
+        }
+    }
+
+    void ToggleBall()
+    {
+        var next = ball is null;
+        var s = automation.SettingsStore.Load();
+        s.BallEnabled = next;
+        automation.SettingsStore.Save(s);
+        SetBallEnabled(next);
+    }
+
+    var startupSettings = automation.SettingsStore.Load();
+    var isResidentDefault = string.IsNullOrEmpty(pipeSuffix);
+
+    if (isResidentDefault)
+    {
+        hotkeyHost = new HotkeyHost(startupSettings.SearchHotkey, () => OpenSearchFromAgent(""));
+        hotkeyHost.Start();
+
+        // 首次启动时把用户常用文件夹、托管库和收藏夹加入全局搜索索引，并在空闲时完成首次扫描。
+        if (!startupSettings.IndexInitialized && indexHost.Index.Roots().Count == 0)
+        {
+            var defaultRoots = new List<string?>
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                startupSettings.ResolvedDownloadFolder(),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyMusic),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
+            };
+            defaultRoots.AddRange(registry.Profiles.Select(p => (string?)p.Path));
+            defaultRoots.AddRange(favorites.List().Select(f => (string?)f.Path));
+            indexHost.EnsureDefaultRoots(defaultRoots.OfType<string>());
+            startupSettings.IndexInitialized = true;
+            automation.SettingsStore.Save(startupSettings);
+        }
+    }
+
     server = new AgentServer(
         organizer,
         pipeName,
@@ -213,12 +340,29 @@ using (instance)
         automation,
         onAutoStartChanged: enabled =>
         {
-            if (string.IsNullOrEmpty(pipeSuffix))
+            if (isResidentDefault)
                 AutoStart.Apply(enabled);
         },
-        dataDirectory: dataDirectory);
+        dataDirectory: dataDirectory,
+        onBallSettingChanged: enabled =>
+        {
+            if (isResidentDefault || args.Contains("--ball"))
+                SetBallEnabled(enabled);
+        },
+        isBallVisible: () => ball is not null,
+        onHotkeyChanged: spec => hotkeyHost?.UpdateHotkey(spec),
+        hotkeyState: () => hotkeyHost?.State ?? (true, false));
+
     automation.OnAutoOrganized = (record, origin) =>
+    {
         NotificationSender.NotifyAutoOrganized(record, origin, automation.SettingsStore.Load(), pipeSuffix);
+        ball?.Refresh();
+    };
+    automation.OnSuggestionsChanged = () =>
+    {
+        tray?.RefreshTooltip();
+        ball?.Refresh();
+    };
     automation.Start();
 
     Console.CancelKeyPress += (_, e) =>
@@ -241,48 +385,18 @@ using (instance)
     }, null, TimeSpan.FromMinutes(1), TimeSpan.FromHours(1));
     Console.WriteLine($"归序后台服务 {version} 已启动：管道 {pipeName}，数据目录 {dataDirectory}，核对中断任务 {recovered} 个，索引 {indexHost.Index.Count:N0} 条。");
 
-    FloatingBall? ball = null;
-    void StartBall()
-    {
-        if (ball is not null)
-            return;
-        Win32.SetProcessDpiAwarenessContext(-4);
-        var log = Path.Combine(dataDirectory, "ball-drops.log");
-        ball = new FloatingBall(paths => File.AppendAllLines(log, paths.Select(path => $"{DateTime.Now:s}\t{path}")));
-        var thread = new Thread(() => ball.Run()) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-    }
-    void ToggleBall()
-    {
-        if (ball is not null)
-        {
-            ball.Close();
-            ball = null;
-        }
-        else
-        {
-            StartBall();
-        }
-    }
-    if (args.Contains("--ball"))
+    if (args.Contains("--ball") || (isResidentDefault && startupSettings.BallEnabled))
         StartBall();
 
     // 正常常驻或带 --tray 时挂载系统托盘图标；带 --pipe 的自动化测试不挂托盘。
-    TrayHost? tray = null;
-    if (string.IsNullOrEmpty(pipeSuffix) || args.Contains("--tray"))
+    if (isResidentDefault || args.Contains("--tray"))
     {
         tray = new TrayHost(
             pendingCount: () => automation.Suggestions.PendingCount(),
             isPaused: () => automation.SettingsStore.Load().IsPaused(DateTimeOffset.UtcNow),
             isBallVisible: () => ball is not null,
-            openUi: extraArgs =>
-            {
-                if (NotificationSender.FindUiExecutable() is { } uiExe)
-                {
-                    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uiExe, extraArgs ?? "") { UseShellExecute = false })?.Dispose(); } catch { }
-                }
-            },
+            openUi: OpenUiFromAgent,
+            openSearch: () => OpenSearchFromAgent(""),
             organizeDownloads: () =>
             {
                 try
@@ -298,14 +412,15 @@ using (instance)
                 s.PausedUntilUtc = s.IsPaused(DateTimeOffset.UtcNow) ? null : DateTimeOffset.UtcNow.AddHours(1).ToString("O");
                 automation.SettingsStore.Save(s);
                 tray?.RefreshTooltip();
+                ball?.Refresh();
             },
             toggleBall: ToggleBall,
             exit: () => server.Stop());
-        automation.OnSuggestionsChanged = () => tray.RefreshTooltip();
         tray.Start();
     }
 
     await server.RunAsync();
+    hotkeyHost?.Dispose();
     tray?.Dispose();
     ball?.Close();
 }

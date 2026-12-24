@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using Guixu.Core;
 
@@ -67,6 +69,39 @@ internal static partial class NotificationSender
                 return dev;
         }
         return null;
+    }
+
+    /// <summary>
+    /// 唤起界面进程：若界面已在运行，直接写命名管道在几十毫秒内弹出主窗口、搜索条或快速预览；
+    /// 未运行时按需启动界面进程。
+    /// </summary>
+    public static void ActivateUi(string? openOrCommand, string? pageOrArg, string? cliFallbackArgs)
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var pipeName = $"guixu-ui-{identity.User?.Value ?? Environment.UserName}";
+            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+            pipe.Connect(90);
+            var bytes = Encoding.UTF8.GetBytes($"{openOrCommand ?? ""}\n{pageOrArg ?? ""}");
+            pipe.Write(bytes, 0, bytes.Length);
+            pipe.Flush();
+            return;
+        }
+        catch (Exception)
+        {
+        }
+
+        if (FindUiExecutable() is { } uiExe)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(uiExe, cliFallbackArgs ?? "") { UseShellExecute = false })?.Dispose();
+            }
+            catch (Exception)
+            {
+            }
+        }
     }
 
     public static bool IsFullscreenOrBusy()

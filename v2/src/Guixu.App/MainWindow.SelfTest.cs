@@ -408,8 +408,126 @@ public sealed partial class MainWindow
             await SaveShotAsync(Path.ChangeExtension(reportPath, ".settings.png"));
             var settingsText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
             ClosePage();
-            return settingsText.Contains("后台常驻与系统通知") && settingsText.Contains("全局快速搜索索引")
+            return settingsText.Contains("后台常驻与系统通知") && settingsText.Contains("全局快速搜索索引") && settingsText.Contains("桌面悬浮球与全局快速搜索")
                 ? null : "设置页渲染不完整";
+        });
+
+        await Step("窗口内搜索：Ctrl+F 当前文件夹范围与全局范围", async () =>
+        {
+            var subScope = Path.Combine(root, "阶段3子目录");
+            Directory.CreateDirectory(subScope);
+            var innerContract = Path.Combine(subScope, "部门采购合同.md");
+            var outerContract = Path.Combine(root, "集团框架合同.md");
+            File.WriteAllText(innerContract, "# 部门采购合同\n\n第一条 交付周期");
+            File.WriteAllText(outerContract, "# 集团框架合同");
+
+            await _agent.CallAsync(Guixu.Ipc.Methods.IndexAddRoot,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = root }, Guixu.Ipc.IpcJson.Default.PathRequest),
+                Guixu.Ipc.IpcJson.Default.IndexStatus);
+            for (var i = 0; i < 40; i++)
+            {
+                var (st, _) = await _agent.CallAsync(Guixu.Ipc.Methods.IndexStatus, null, Guixu.Ipc.IpcJson.Default.IndexStatus);
+                if (st is { Scanning: false, Count: > 0 })
+                    break;
+                await Task.Delay(100);
+            }
+
+            // 模拟在子目录中按 Ctrl+F 仅搜索当前文件夹（拼音首字母 ht）
+            await NavigateAsync(new Location(subScope, null));
+            _searchGlobal = false;
+            await NavigateAsync(new Location(null, "ht .md", SearchScope: subScope));
+            if (_entries.Count != 1 || _entries[0].Name != "部门采购合同.md")
+                return $"当前文件夹范围搜索结果不对：{string.Join(",", _entries.Select(e => e.Name))}";
+
+            // 模拟 Ctrl+Shift+F 搜索全部范围
+            _searchGlobal = true;
+            await NavigateAsync(new Location(null, "ht .md", SearchScope: null));
+            if (_entries.Count < 2)
+                return $"全局范围搜索结果不足：{_entries.Count}";
+            await NavigateAsync(new Location(root, null));
+            return null;
+        });
+
+        await Step("全局快速搜索条：筛选标签、命令入口、空格快速预览与 Ctrl+回车定位", async () =>
+        {
+            var searchWin = EnsureOwnedSearchWindow();
+            await searchWin.ShowSearchAsync("hetong .md", activate: false);
+            await NextFrame();
+            if (searchWin.ChipCount < 1 || !searchWin.CurrentItems.Any(i => i.Name == "部门采购合同.md"))
+                return $"搜索条筛选标签或拼音匹配异常：chips={searchWin.ChipCount}, items={searchWin.CurrentItems.Count}";
+
+            // 空格快速预览：打开并关闭
+            await searchWin.OpenSelectedPreviewForTestAsync();
+            if (!searchWin.IsQuickPreviewOpen)
+                return "搜索条内未能打开空格快速预览";
+
+            // 复制路径
+            searchWin.Dismiss();
+            await searchWin.ShowSearchAsync("部门采购合同 .md", activate: false);
+            var copied = searchWin.CopySelectedPathText();
+            if (copied is null || !copied.EndsWith("部门采购合同.md", StringComparison.OrdinalIgnoreCase))
+                return $"搜索条复制路径异常：{copied}";
+
+            // Ctrl+回车：在归序主窗口中定位并选中目标文件
+            await searchWin.ExecuteSelectedAsync(locateInMain: true);
+            if (!Same(_folder, Path.Combine(root, "阶段3子目录")) || !SelectedPaths().Any(p => p.EndsWith("部门采购合同.md", StringComparison.OrdinalIgnoreCase)))
+                return $"Ctrl+回车未在主窗口中定位选中目标文件：folder={_folder}";
+
+            // 搜索条兼作命令入口：输入拼音首字母或中文直接执行暂停与恢复
+            await searchWin.ShowSearchAsync("暂停自动整理", activate: false);
+            if (!searchWin.CurrentItems.Any(i => i.IsCommand && i.CommandId == "toggle_pause"))
+                return "搜索条未识别“暂停自动整理”命令";
+            var cmdRes = await searchWin.ExecuteSelectedAsync();
+            if (cmdRes is null || !cmdRes.Contains("暂停"))
+                return $"搜索条命令执行异常：{cmdRes}";
+            await searchWin.ExecuteSelectedAsync(); // 恢复自动整理
+            searchWin.Dismiss();
+            await NavigateAsync(new Location(root, null));
+            return null;
+        });
+
+        await Step("悬浮球四区投放、未命中规则进建议确认与一键撤销", async () =>
+        {
+            var ballSrc = Path.Combine(root, "悬浮球测试");
+            var ballInbox = Path.Combine(root, "收集箱测试");
+            Directory.CreateDirectory(ballSrc);
+            var settings = _autoStatus!.Settings;
+            settings.InboxFolder = ballInbox;
+            await SaveAutomationSettingsAsync(settings);
+
+            var unmatched = Path.Combine(ballSrc, "未知格式归档_xyz.dat");
+            File.WriteAllText(unmatched, "xyz");
+            var (unmatchedReply, err1) = await _agent.CallAsync(Guixu.Ipc.BallMethods.Drop,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.BallDropRequest { Paths = [unmatched], Zone = "auto" }, Guixu.Ipc.IpcJson.Default.BallDropRequest),
+                Guixu.Ipc.IpcJson.Default.BallDropReply);
+            if (unmatchedReply is null || !unmatchedReply.NeedsConfirm || !File.Exists(unmatched))
+                return $"未命中规则的文件未进入待确认建议：{err1}";
+
+            var inboxFile = Path.Combine(ballSrc, "稍后整理便签.txt");
+            File.WriteAllText(inboxFile, "note");
+            var (inboxReply, err2) = await _agent.CallAsync(Guixu.Ipc.BallMethods.Drop,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.BallDropRequest { Paths = [inboxFile], Zone = "inbox" }, Guixu.Ipc.IpcJson.Default.BallDropRequest),
+                Guixu.Ipc.IpcJson.Default.BallDropReply);
+            if (inboxReply is null || inboxReply.MovedCount != 1 || !File.Exists(Path.Combine(ballInbox, "稍后整理便签.txt")))
+                return $"悬浮球收集箱投放失败：{err2}";
+
+            var (ballStatus, _) = await _agent.CallAsync(Guixu.Ipc.BallMethods.Status, null, Guixu.Ipc.IpcJson.Default.BallStatusReply);
+            if (ballStatus is null || !ballStatus.RecentFiles.Any(f => f.Name == "稍后整理便签.txt"))
+                return "悬浮球快捷面板最近整理列表未更新";
+
+            await UndoAsync(inboxReply.TaskId);
+            if (!File.Exists(inboxFile))
+                return "悬浮球投放记录无法一键撤销";
+
+            File.Delete(unmatched);
+            File.Delete(inboxFile);
+            File.Delete(Path.Combine(root, "集团框架合同.md"));
+            Directory.Delete(Path.Combine(root, "阶段3子目录"), recursive: true);
+            Directory.Delete(ballSrc, recursive: true);
+            if (Directory.Exists(ballInbox))
+                Directory.Delete(ballInbox, recursive: true);
+            await RefreshAsync();
+            return null;
         });
 
         // 截图：主窗口、时间线和回收区各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。

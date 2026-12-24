@@ -25,6 +25,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
     private const int CmdTogglePause = 1004;
     private const int CmdToggleBall = 1005;
     private const int CmdExit = 1006;
+    private const int CmdSearch = 1007;
 
     private static TrayHost? _instance;
 
@@ -32,6 +33,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
     private readonly Func<bool> _isPaused;
     private readonly Func<bool> _isBallVisible;
     private readonly Action<string?> _openUi;
+    private readonly Action _openSearch;
     private readonly Action _organizeDownloads;
     private readonly Action _togglePause;
     private readonly Action _toggleBall;
@@ -44,6 +46,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
         Func<bool> isPaused,
         Func<bool> isBallVisible,
         Action<string?> openUi,
+        Action openSearch,
         Action organizeDownloads,
         Action togglePause,
         Action toggleBall,
@@ -53,6 +56,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
         _isPaused = isPaused;
         _isBallVisible = isBallVisible;
         _openUi = openUi;
+        _openSearch = openSearch;
         _organizeDownloads = organizeDownloads;
         _togglePause = togglePause;
         _toggleBall = toggleBall;
@@ -154,6 +158,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
             var paused = _isPaused();
             var ball = _isBallVisible();
             AppendMenu(menu, MfString, CmdOpen, "打开归序工作台");
+            AppendMenu(menu, MfString, CmdSearch, "全局快速搜索");
             AppendMenu(menu, MfString, CmdOrganizeDownloads, "立即整理下载");
             AppendMenu(menu, MfString, CmdSuggestions, pending > 0 ? $"查看建议（{pending}）" : "查看建议");
             AppendMenu(menu, MfSeparator, 0, "");
@@ -169,6 +174,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
             switch (selected)
             {
                 case CmdOpen: _openUi(null); break;
+                case CmdSearch: _openSearch(); break;
                 case CmdOrganizeDownloads: Task.Run(_organizeDownloads); break;
                 case CmdSuggestions: _openUi("--page automation"); break;
                 case CmdTogglePause: Task.Run(_togglePause); break;

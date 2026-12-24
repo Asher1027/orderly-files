@@ -29,6 +29,18 @@ public sealed class DispatchRule
     };
 }
 
+/// <summary>悬浮球在单个显示器上的记忆位置：支持贴边半隐藏或自由坐标。</summary>
+public sealed class BallPlacement
+{
+    /// <summary>left、right、top 或 none。</summary>
+    [JsonPropertyName("edge")] public string Edge { get; set; } = "right";
+    /// <summary>沿工作区高度（或顶部贴边时沿宽度）的相对位置 0..1，分辨率/缩放变化后仍落在合理位置。</summary>
+    [JsonPropertyName("ratio")] public double Ratio { get; set; } = 0.5;
+    [JsonPropertyName("x")] public int X { get; set; }
+    [JsonPropertyName("y")] public int Y { get; set; }
+    [JsonPropertyName("docked")] public bool Docked { get; set; } = true;
+}
+
 /// <summary>自动化与后台常驻设置，保存在数据目录的 automation.json。</summary>
 public sealed partial class AutomationSettings
 {
@@ -44,6 +56,19 @@ public sealed partial class AutomationSettings
     [JsonPropertyName("auto_start")] public bool AutoStart { get; set; }
     [JsonPropertyName("notifications_enabled")] public bool NotificationsEnabled { get; set; } = true;
     [JsonPropertyName("do_not_disturb")] public bool DoNotDisturb { get; set; }
+    /// <summary>是否显示桌面悬浮球（默认开启）。</summary>
+    [JsonPropertyName("ball_enabled")] public bool BallEnabled { get; set; } = true;
+    /// <summary>悬浮球“收集箱（稍后处理）”文件夹路径；留空时使用“下载\收集箱”。</summary>
+    [JsonPropertyName("inbox_folder")] public string? InboxFolder { get; set; }
+    /// <summary>全局快速搜索热键，默认 Alt+S。</summary>
+    [JsonPropertyName("search_hotkey")] public string SearchHotkey { get; set; } = HotkeyParser.DefaultHotkey;
+    /// <summary>是否已初始化过默认全局搜索范围。</summary>
+    [JsonPropertyName("index_initialized")] public bool IndexInitialized { get; set; }
+    /// <summary>最近使用的托管库编号（悬浮球展开时展示前两个有效库）。</summary>
+    [JsonPropertyName("recent_library_ids")] public List<string> RecentLibraryIds { get; set; } = [];
+    /// <summary>各显示器上的悬浮球位置记忆（按显示器设备名保存）。</summary>
+    [JsonPropertyName("ball_placements")] public Dictionary<string, BallPlacement> BallPlacements { get; set; } = [];
+    [JsonPropertyName("ball_last_monitor")] public string? BallLastMonitor { get; set; }
     /// <summary>暂停自动整理截止时间（UTC ISO 字符串，或 "forever"）。</summary>
     [JsonPropertyName("paused_until_utc")] public string? PausedUntilUtc { get; set; }
     /// <summary>撤销回下载文件夹的文件路径键，不再自动整理。</summary>
@@ -63,6 +88,39 @@ public sealed partial class AutomationSettings
         !string.IsNullOrWhiteSpace(DownloadFolder) && Directory.Exists(DownloadFolder)
             ? DownloadFolder
             : KnownDownloadsFolder() ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+
+    public string ResolvedInboxFolder() =>
+        !string.IsNullOrWhiteSpace(InboxFolder) ? Path.GetFullPath(InboxFolder) : Path.Combine(ResolvedDownloadFolder(), "收集箱");
+
+    public void TouchRecentLibrary(string? libraryId)
+    {
+        if (string.IsNullOrWhiteSpace(libraryId) || libraryId == DispatchRule.InPlaceTarget)
+            return;
+        RecentLibraryIds.RemoveAll(id => string.Equals(id, libraryId, StringComparison.OrdinalIgnoreCase));
+        RecentLibraryIds.Insert(0, libraryId);
+        if (RecentLibraryIds.Count > 6)
+            RecentLibraryIds.RemoveRange(6, RecentLibraryIds.Count - 6);
+    }
+
+    public List<Profile> RecentLibraries(IReadOnlyList<Profile> profiles, int max = 2)
+    {
+        var ordered = new List<Profile>(max);
+        foreach (var id in RecentLibraryIds)
+        {
+            if (profiles.FirstOrDefault(p => p.Id == id && Directory.Exists(p.Path)) is { } match && !ordered.Contains(match))
+                ordered.Add(match);
+            if (ordered.Count >= max)
+                return ordered;
+        }
+        foreach (var profile in profiles)
+        {
+            if (Directory.Exists(profile.Path) && !ordered.Contains(profile))
+                ordered.Add(profile);
+            if (ordered.Count >= max)
+                break;
+        }
+        return ordered;
+    }
 
     public static string? KnownDownloadsFolder()
     {
@@ -121,6 +179,16 @@ public sealed partial class AutomationSettingsStore(string filePath)
 
     public void Save(AutomationSettings settings)
     {
+        if (!string.IsNullOrWhiteSpace(settings.SearchHotkey))
+        {
+            if (!HotkeyParser.TryParse(settings.SearchHotkey, out var parsedHotkey, out var hotkeyError))
+                throw new GuixuException(hotkeyError!);
+            settings.SearchHotkey = parsedHotkey.Canonical;
+        }
+        else
+        {
+            settings.SearchHotkey = HotkeyParser.DefaultHotkey;
+        }
         foreach (var rule in settings.DispatchRules)
         {
             if (string.IsNullOrWhiteSpace(rule.Name))

@@ -1,6 +1,6 @@
 namespace Guixu.Core;
 
-public sealed record SearchHit(string Path, string Name, bool IsFolder, long Size, long MtimeNs);
+public sealed record SearchHit(string Path, string Name, bool IsFolder, long Size, long MtimeNs, bool IsRecent = false);
 
 /// <param name="Note">这次搜索里没有生效的部分的说明，例如尚未接入的标签筛选；没有时为 null。</param>
 public sealed record SearchPage(List<SearchHit> Hits, int Total, string? Note);
@@ -65,6 +65,12 @@ public sealed class SearchIndex
         return [.. db.Rows("SELECT path FROM roots ORDER BY path").Select(row => row.Text("path"))];
     }
 
+    public double? LastScannedUnix()
+    {
+        using var db = new Db(DatabasePath);
+        return db.First("SELECT MAX(scanned) AS last_scan FROM roots WHERE scanned IS NOT NULL")?.Real("last_scan");
+    }
+
     /// <summary>登记一个要索引的根目录。登记后需要 <see cref="Scan"/> 才有内容。</summary>
     public void AddRoot(string path)
     {
@@ -100,11 +106,12 @@ public sealed class SearchIndex
         var total = 0;
         lock (_gate)
         {
-            foreach (var path in Roots().Where(path => root is null || Paths.Same(path, root)))
+            var allRoots = Roots();
+            foreach (var path in allRoots.Where(path => root is null || Paths.Same(path, root)))
             {
                 var found = new List<(string Dir, FileSystemInfo Info)>();
                 if (Directory.Exists(path))
-                    Walk(path, found, stop);
+                    Walk(path, found, stop, allRoots);
                 if (stop.IsCancellationRequested)
                     return total;
                 using var db = new Db(DatabasePath);
@@ -155,11 +162,64 @@ public sealed class SearchIndex
         }
     }
 
-    /// <summary>解析搜索条的输入（词和筛选写法）并返回排好序的结果。</summary>
-    public SearchPage Search(string text, int limit = 50, DateTime? now = null)
+    /// <summary>最近打开或整理过的项目（按时间从新到旧），供全局搜索条空输入时直接展示。</summary>
+    public List<SearchHit> RecentHits(int limit = 12, string? scopeFolder = null)
     {
+        string? resolvedScope = null;
+        if (!string.IsNullOrWhiteSpace(scopeFolder))
+            resolvedScope = Paths.Resolve(scopeFolder);
+
+        lock (_gate)
+        {
+            using var db = new Db(DatabasePath);
+            var hits = new List<SearchHit>(limit);
+            foreach (var row in db.Rows("SELECT path FROM recent ORDER BY used DESC LIMIT ?", Math.Max(limit * 3, 30)))
+            {
+                var path = row.Text("path");
+                if (resolvedScope is not null && (!Paths.IsRelativeTo(path, resolvedScope) || Paths.Same(path, resolvedScope)))
+                    continue;
+                if (Entry(db, path) is { } entry)
+                {
+                    hits.Add(new SearchHit(path, entry.Text("name"), entry.Flag("folder"), entry.Long("size"), entry.Long("mtime"), IsRecent: true));
+                }
+                else if (File.Exists(path))
+                {
+                    var fi = new FileInfo(path);
+                    hits.Add(new SearchHit(fi.FullName, fi.Name, false, fi.Length, Mtime(fi), IsRecent: true));
+                }
+                else if (Directory.Exists(path))
+                {
+                    var di = new DirectoryInfo(path);
+                    hits.Add(new SearchHit(di.FullName, di.Name, true, 0, Mtime(di), IsRecent: true));
+                }
+                if (hits.Count >= limit)
+                    break;
+            }
+            return hits;
+        }
+    }
+
+    /// <summary>解析搜索条的输入（词和筛选写法）并返回排好序的结果；可限定在单个文件夹 <paramref name="scopeFolder"/> 内。</summary>
+    public SearchPage Search(string text, int limit = 50, DateTime? now = null, string? scopeFolder = null)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            var recents = RecentHits(limit, scopeFolder);
+            return new SearchPage(recents, recents.Count, null);
+        }
+
         var query = SearchQuery.Parse(text, now);
         string? note = null;
+
+        string? resolvedScope = null;
+        if (!string.IsNullOrWhiteSpace(scopeFolder))
+        {
+            resolvedScope = Paths.Resolve(scopeFolder);
+            var roots = Roots();
+            if (!roots.Any(r => Paths.IsRelativeTo(resolvedScope, r)))
+                return SearchAdHocFolder(resolvedScope, query, limit, out note);
+        }
+
         HashSet<long>? allowed = null;
         if (query.Tag is not null)
         {
@@ -169,12 +229,24 @@ public sealed class SearchIndex
             }
             else
             {
-                // 标签只打在托管库的文件上：先取出带这个标签的路径，再限定在它们对应的条目里搜索。
                 using var db = new Db(DatabasePath);
                 allowed = [.. TagPaths(query.Tag).Select(path => Entry(db, path)?.Long("id")).OfType<long>()];
             }
         }
-        var result = _names.Search(query, limit, allowed, _recent);
+        if (resolvedScope is not null)
+        {
+            using var db = new Db(DatabasePath);
+            var prefix = resolvedScope.TrimEnd('\\') + "\\";
+            var scopedIds = db.Rows(
+                "SELECT e.id FROM entries e JOIN dirs d ON d.id=e.dir WHERE d.path=? OR SUBSTR(d.path,1,?)=? COLLATE NOCASE",
+                resolvedScope, prefix.Length, prefix)
+                .Select(r => r.Long("id"))
+                .ToHashSet();
+            allowed = allowed is null ? scopedIds : [.. allowed.Where(scopedIds.Contains)];
+        }
+
+        var recentSnapshot = _recent;
+        var result = _names.Search(query, limit, allowed, recentSnapshot);
         var hits = new List<SearchHit>(result.Ids.Count);
         if (result.Ids.Count > 0)
         {
@@ -183,10 +255,50 @@ public sealed class SearchIndex
             {
                 // 只为最终显示的几十条去数据库取路径；匹配、筛选和排序都已在内存里完成。
                 if (db.First("SELECT d.path AS dir,e.name,e.folder,e.size,e.mtime FROM entries e JOIN dirs d ON d.id=e.dir WHERE e.id=?", id) is { } row)
-                    hits.Add(new SearchHit(Path.Combine(row.Text("dir"), row.Text("name")), row.Text("name"), row.Flag("folder"), row.Long("size"), row.Long("mtime")));
+                    hits.Add(new SearchHit(Path.Combine(row.Text("dir"), row.Text("name")), row.Text("name"), row.Flag("folder"), row.Long("size"), row.Long("mtime"), recentSnapshot.Contains(id)));
             }
         }
         return new SearchPage(hits, result.Total, note);
+    }
+
+    private SearchPage SearchAdHocFolder(string folder, SearchQuery query, int limit, out string? note)
+    {
+        note = null;
+        if (!Directory.Exists(folder))
+            return new SearchPage([], 0, null);
+        var found = new List<(string Dir, FileSystemInfo Info)>();
+        Walk(folder, found, CancellationToken.None, [folder]);
+        var tempIndex = new NameIndex(Math.Max(found.Count, 16));
+        for (var i = 0; i < found.Count; i++)
+        {
+            var info = found[i].Info;
+            tempIndex.Add(i, info.Name, Size(info), Mtime(info), IsFolder(info));
+        }
+        HashSet<long>? allowed = null;
+        if (query.Tag is not null)
+        {
+            if (TagPaths is null)
+            {
+                note = "标签筛选还没有接入全局搜索，已忽略 #" + query.Tag;
+            }
+            else
+            {
+                var taggedSet = TagPaths(query.Tag).Select(Paths.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                allowed = [];
+                for (var i = 0; i < found.Count; i++)
+                {
+                    if (taggedSet.Contains(Paths.Key(found[i].Info.FullName)))
+                        allowed.Add(i);
+                }
+            }
+        }
+        var res = tempIndex.Search(query, limit, allowed);
+        var hits = res.Ids.Select(id =>
+        {
+            var info = found[(int)id].Info;
+            return new SearchHit(info.FullName, info.Name, IsFolder(info), Size(info), Mtime(info));
+        }).ToList();
+        return new SearchPage(hits, res.Total, note);
     }
 
     /// <summary>把一批磁盘变化反映到索引（来自变更通知，或归序自己的操作）。不在任何根目录内的路径被忽略。</summary>
@@ -224,6 +336,54 @@ public sealed class SearchIndex
 
     // ── 规则 ─────────────────────────────────────────────────
 
+    private static readonly string[] SystemDirectories = BuildSystemDirectories();
+
+    private static string[] BuildSystemDirectories()
+    {
+        var list = new List<string>();
+        void Add(Environment.SpecialFolder folder)
+        {
+            var p = Environment.GetFolderPath(folder);
+            if (!string.IsNullOrWhiteSpace(p))
+                list.Add(Paths.Resolve(p));
+        }
+        Add(Environment.SpecialFolder.Windows);
+        Add(Environment.SpecialFolder.ProgramFiles);
+        Add(Environment.SpecialFolder.ProgramFilesX86);
+        Add(Environment.SpecialFolder.CommonApplicationData);
+        Add(Environment.SpecialFolder.LocalApplicationData);
+        Add(Environment.SpecialFolder.ApplicationData);
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+            list.Add(Path.Combine(Paths.Resolve(userProfile), "AppData"));
+        return [.. list.Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
+
+    /// <summary>系统目录与程序安装目录默认排除（除非用户把该目录或其子目录显式添加为索引根）。</summary>
+    public static bool ExcludedSystemDirectory(string fullPath, IReadOnlyList<string> explicitRoots)
+    {
+        var name = Path.GetFileName(fullPath.TrimEnd('\\'));
+        if (name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("$Recycle.Bin", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Recovery", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("PerfLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(RecycleArea.FolderName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        foreach (var sysDir in SystemDirectories)
+        {
+            if (Paths.Same(fullPath, sysDir) || Paths.IsRelativeTo(fullPath, sysDir))
+            {
+                // 若用户显式把某个位于 AppData/ProgramFiles 内的目录设为索引根，则允许扫描该根。
+                if (explicitRoots.Any(r => Paths.IsRelativeTo(r, sysDir)))
+                    return false;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>不进索引的名称：隐藏项、以点或美元符号开头的系统项、下载中的临时文件、链接。</summary>
     public static bool Excluded(FileSystemInfo info)
     {
@@ -237,7 +397,7 @@ public sealed class SearchIndex
 
     private static bool InRoots(List<string> roots, string path) => roots.Any(root => Paths.IsRelativeTo(path, root) && !Paths.Same(path, root));
 
-    /// <summary>路径上从根目录往下的每一级都不能是被排除的名称。</summary>
+    /// <summary>路径上从根目录往下的每一级都不能是被排除的名称或默认排除的系统目录。</summary>
     private static bool Visible(List<string> roots, string path)
     {
         var root = roots.FirstOrDefault(root => Paths.IsRelativeTo(path, root));
@@ -248,11 +408,13 @@ public sealed class SearchIndex
             FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
             if (!info.Exists || Excluded(info))
                 return false;
+            if ((info.Attributes & FileAttributes.Directory) != 0 && ExcludedSystemDirectory(info.FullName, roots))
+                return false;
         }
         return true;
     }
 
-    private static void Walk(string directory, List<(string, FileSystemInfo)> found, CancellationToken stop)
+    private static void Walk(string directory, List<(string, FileSystemInfo)> found, CancellationToken stop, IReadOnlyList<string> explicitRoots)
     {
         if (stop.IsCancellationRequested)
             return;
@@ -269,9 +431,12 @@ public sealed class SearchIndex
         {
             if (Excluded(child))
                 continue;
+            var isDir = (child.Attributes & FileAttributes.Directory) != 0;
+            if (isDir && ExcludedSystemDirectory(child.FullName, explicitRoots))
+                continue;
             found.Add((directory, child));
-            if ((child.Attributes & FileAttributes.Directory) != 0)
-                Walk(child.FullName, found, stop);
+            if (isDir)
+                Walk(child.FullName, found, stop, explicitRoots);
         }
     }
 
@@ -363,7 +528,7 @@ public sealed class SearchIndex
         var found = new List<(string, FileSystemInfo)> { (Path.GetDirectoryName(path)!, info) };
         // 新出现的文件夹可能是整个移进来的：连同里面的内容一起收录。
         if (IsFolder(info))
-            Walk(path, found, CancellationToken.None);
+            Walk(path, found, CancellationToken.None, roots);
         Insert(db, found, intoMemory: true);
     }
 

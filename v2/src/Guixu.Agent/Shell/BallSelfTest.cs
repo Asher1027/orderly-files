@@ -1,42 +1,62 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
+using Guixu.Core;
 using static Guixu.Agent.Shell.Win32;
 
 namespace Guixu.Agent.Shell;
 
 /// <summary>
-/// 悬浮球自检：显示悬浮球，然后用系统为一个真实文件生成的拖放数据，
-/// 通过注册给系统的那个接口指针依次调用“拖入”和“放下”，核对收到的路径。
-/// 它覆盖了窗口创建、分层绘制、拖放注册和文件路径读取；没有覆盖的只有真实的鼠标拖动。
-/// 每个状态停留约 2 秒，方便截图。
+/// 阶段 3 悬浮球自检：
+/// 验证待机贴边、拖入展开四个投放区、悬停切换投放区、投放排队处理与完成气泡、
+/// 无规则命中橙色待确认角标、单击快捷面板开关、以及全屏独占自动隐藏与恢复。
 /// </summary>
 internal static unsafe class BallSelfTest
 {
     private static readonly Guid DataObjectHandler = new("B8C0BD9F-ED24-455C-83E6-D5390C4FE8C4");
-    private const nuint EnterTimer = 10, DropTimer = 11, QuitTimer = 12;
+    private const nuint StepEnter = 10, StepZones = 11, StepDropAuto = 12, StepCheckDone = 13, StepConfirm = 14, StepPanelAndFs = 15, StepQuit = 16;
 
     public static int Run(string file)
     {
         file = Path.GetFullPath(file);
-        var received = new List<string>();
+        var received = new List<(string Path, string Zone, string? LibId)>();
         var states = new List<string>();
         var failures = new List<string>();
         var hotkey = false;
+        var simulatedFullscreen = false;
+        var forceConfirm = false;
+
         FloatingBall ball = null!;
-        ball = new FloatingBall(received.AddRange);
+        var host = new FloatingBallHost
+        {
+            ExecuteDrop = (paths, zone, libId) =>
+            {
+                foreach (var p in paths)
+                    received.Add((p, zone, libId));
+                Thread.Sleep(90);
+                return forceConfirm
+                    ? new BallDropOutcome(0, paths.Count, 0, 0, "未命中规则，已进建议列表", null, NeedsConfirm: true)
+                    : new BallDropOutcome(paths.Count, 0, 0, 1, "已归入 1 个位置", "selftest-task", NeedsConfirm: false);
+            },
+            PendingCount = () => forceConfirm ? 1 : 0,
+            RecentLibraries = () => [("lib-work", "办公票据"), ("lib-study", "学习资料")],
+            RecentFiles = () => [new RecentOrganizedItem(file, Path.GetFileName(file), "办公票据", "selftest-task", "2026-12-06T22:00:00")],
+            FullscreenDetector = () => simulatedFullscreen,
+        };
+        ball = new FloatingBall(host);
+
         var com = new StrategyBasedComWrappers();
         IDropTarget? target = null;
         IDataObject? data = null;
 
         ball.MessageHook = (message, id) =>
         {
-            if (message != WmTimer || id < EnterTimer)
+            if (message != WmTimer || id < StepEnter)
                 return false;
             KillTimer(ball.Window, id);
             var effect = DropEffectCopy;
             switch (id)
             {
-                case EnterTimer:
+                case StepEnter:
                     target = (IDropTarget)com.GetOrCreateObjectForComInstance(ball.DropTargetPointer, CreateObjectFlags.None);
                     data = ShellDataObject(com, file);
                     if (data is null)
@@ -44,16 +64,64 @@ internal static unsafe class BallSelfTest
                     else if (target.DragEnter(data, 0, default, ref effect) != 0 || effect != DropEffectCopy)
                         failures.Add("拖入未被接受");
                     states.Add(ball.State.ToString());
-                    SetTimer(ball.Window, DropTimer, 2000, 0);
+                    SetTimer(ball.Window, StepZones, 120, 0);
                     break;
-                case DropTimer:
+
+                case StepZones:
+                    // 验证四个投放区（0=自动分类，1=库1，3=收集箱）坐标命中切换
+                    var r = ball.Bounds;
+                    int w = r.Right - r.Left, h = r.Bottom - r.Top;
+                    target!.DragOver(0, new Point { X = r.Left + w / 4, Y = r.Top + h / 2 }, ref effect);
+                    if (ball.ActiveZone != 1)
+                        failures.Add($"库1投放区未命中：{ball.ActiveZone}");
+                    target.DragOver(0, new Point { X = r.Left + w * 3 / 4, Y = r.Top + h / 2 }, ref effect);
+                    if (ball.ActiveZone != 2)
+                        failures.Add($"库2投放区未命中：{ball.ActiveZone}");
+                    target.DragOver(0, new Point { X = r.Left + w / 2, Y = r.Top + h * 7 / 8 }, ref effect);
+                    if (ball.ActiveZone != 3)
+                        failures.Add($"收集箱投放区未命中：{ball.ActiveZone}");
+                    target.DragOver(0, new Point { X = r.Left + w / 2, Y = r.Top + h / 6 }, ref effect);
+                    if (ball.ActiveZone != 0)
+                        failures.Add($"默认自动分类投放区未命中：{ball.ActiveZone}");
+                    SetTimer(ball.Window, StepDropAuto, 120, 0);
+                    break;
+
+                case StepDropAuto:
                     if (data is not null && target!.Drop(data, 0, default, ref effect) != 0)
                         failures.Add("放下失败");
-                    states.Add(ball.State.ToString());
-                    SetTimer(ball.Window, QuitTimer, 2500, 0);
+                    states.Add(ball.State.ToString()); // Processing
+                    SetTimer(ball.Window, StepCheckDone, 280, 0);
                     break;
+
+                case StepCheckDone:
+                    states.Add(ball.State.ToString()); // Done
+                    forceConfirm = true;
+                    target!.DragEnter(data!, 0, default, ref effect);
+                    target.Drop(data!, 0, default, ref effect);
+                    SetTimer(ball.Window, StepConfirm, 280, 0);
+                    break;
+
+                case StepConfirm:
+                    states.Add(ball.State.ToString()); // NeedsConfirm
+                    SetTimer(ball.Window, StepPanelAndFs, 120, 0);
+                    break;
+
+                case StepPanelAndFs:
+                    ball.ToggleQuickPanel();
+                    if (!ball.PanelOpen)
+                        failures.Add("快捷面板未能展开");
+                    simulatedFullscreen = true;
+                    ball.CheckFullscreenNow();
+                    if (!ball.HiddenForFullscreen || ball.PanelOpen)
+                        failures.Add("全屏场景未自动隐藏悬浮球与快捷面板");
+                    simulatedFullscreen = false;
+                    ball.CheckFullscreenNow();
+                    if (ball.HiddenForFullscreen)
+                        failures.Add("退出全屏后悬浮球未自动恢复显示");
+                    SetTimer(ball.Window, StepQuit, 120, 0);
+                    break;
+
                 default:
-                    states.Add(ball.State.ToString());
                     ball.Close();
                     break;
             }
@@ -64,12 +132,11 @@ internal static unsafe class BallSelfTest
         {
             var bounds = ball.Bounds;
             Console.WriteLine($"RECT {bounds.Left} {bounds.Top} {bounds.Right - bounds.Left} {bounds.Bottom - bounds.Top}");
-            // 只探测 Alt+空格 能否注册为全局热键，立即注销，不占用它。
-            hotkey = RegisterHotKey(ball.Window, 1, 0x1 | 0x4000, 0x20);
+            hotkey = RegisterHotKey(ball.Window, 1, 0x1 | 0x4000, 0x53);
             if (hotkey)
                 UnregisterHotKey(ball.Window, 1);
             states.Add(ball.State.ToString());
-            SetTimer(ball.Window, EnterTimer, 2000, 0);
+            SetTimer(ball.Window, StepEnter, 120, 0);
         }));
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -77,18 +144,18 @@ internal static unsafe class BallSelfTest
 
         if (!ball.DropRegistered)
             failures.Add("拖放注册失败");
-        if (received.Count != 1 || !string.Equals(received[0], file, StringComparison.OrdinalIgnoreCase))
-            failures.Add($"收到的路径不对：{string.Join(" | ", received)}");
-        if (!states.SequenceEqual(["Idle", "Hover", "Done", "Idle"]))
-            failures.Add($"状态顺序不对：{string.Join(",", states)}");
+        if (received.Count != 2 || !string.Equals(received[0].Path, file, StringComparison.OrdinalIgnoreCase) || received[0].Zone != "auto")
+            failures.Add($"收到的投放记录不对：{string.Join(" | ", received.Select(x => $"{x.Path}@{x.Zone}"))}");
+        if (!states.SequenceEqual(["Idle", "Hover", "Processing", "Done", "NeedsConfirm"]))
+            failures.Add($"状态顺序不对：{string.Join(" -> ", states)}");
+
         Console.WriteLine($"states   {string.Join(" -> ", states)}");
-        Console.WriteLine($"received {string.Join(" | ", received)}");
-        Console.WriteLine($"hotkey   Alt+Space {(hotkey ? "可注册" : "已被占用")}");
+        Console.WriteLine($"received {string.Join(" | ", received.Select(x => $"{x.Zone}:{Path.GetFileName(x.Path)}"))}");
+        Console.WriteLine($"hotkey   Alt+S {(hotkey ? "可注册" : "已被占用（设置页将提示改键）")}");
         Console.WriteLine(failures.Count == 0 ? "PASS" : "FAIL " + string.Join("；", failures));
         return failures.Count == 0 ? 0 : 1;
     }
 
-    /// <summary>向系统外壳要一份代表这个文件的拖放数据，与资源管理器拖出文件时给出的是同一种对象。</summary>
     private static IDataObject? ShellDataObject(StrategyBasedComWrappers com, string file)
     {
         if (SHCreateItemFromParsingName(file, 0, Iids.ShellItem, out var itemPointer) != 0)

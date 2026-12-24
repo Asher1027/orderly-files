@@ -3,6 +3,22 @@ namespace Guixu.Core;
 /// <summary>延迟整理队列里的一项：例如刚下载的安装包等待 30 分钟后再归位。</summary>
 public sealed record DelayedFileInfo(string SourcePath, string TargetLabel, int RemainingMinutes);
 
+public sealed record BallDropOutcome(
+    int MovedCount,
+    int SuggestedCount,
+    int SkippedCount,
+    int DestinationCount,
+    string Summary,
+    string? TaskId,
+    bool NeedsConfirm);
+
+public sealed record RecentOrganizedItem(
+    string Path,
+    string Name,
+    string FolderName,
+    string TaskId,
+    string Time);
+
 /// <summary>
 /// 后台自动化总控：统一监听下载文件夹、1.4.0 监测目录（watchers.json）和设为“先建议/自动整理”的托管库根目录。
 /// 空闲时不扫盘，由系统变更通知唤醒稳定检查定时器；满足稳定时长且未被占用后才归位或写入建议中心。
@@ -419,6 +435,193 @@ public sealed class AutomationEngine : IDisposable
             });
         }
         return new OrganizePlan { Root = "", Rows = rows, SkippedItems = skipped };
+    }
+
+    /// <summary>
+    /// 悬浮球四个投放区的处理：
+    /// - auto：按分流规则直接归位；没有规则命中或需确认的不擅自移动，进入建议列表并返回 NeedsConfirm=true。
+    /// - library：归入指定托管库并更新最近使用的库顺序。
+    /// - inbox：移入收集箱（稍后处理）。
+    /// </summary>
+    public BallDropOutcome ExecuteBallDrop(IReadOnlyList<string> rawPaths, string zone = "auto", string? libraryId = null)
+    {
+        var distinct = rawPaths.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (distinct.Count == 0)
+            return new BallDropOutcome(0, 0, 0, 0, "没有可处理的文件", null, false);
+
+        var settings = SettingsStore.Load();
+        var profiles = Registry.Profiles;
+
+        if (string.Equals(zone, "inbox", StringComparison.OrdinalIgnoreCase))
+        {
+            var inbox = settings.ResolvedInboxFolder();
+            Directory.CreateDirectory(inbox);
+            var moveRecord = _exclusive(() => Operations.Move(distinct, inbox, Collision.KeepBoth, origin: "悬浮球 · 收集箱"))!;
+            var doneItems = moveRecord.Items.Where(i => i.Status == OpStatus.Done && i.Target.Length > 0).ToList();
+            var skippedCount = moveRecord.Items.Count - doneItems.Count;
+            if (doneItems.Count == 0)
+                return new BallDropOutcome(0, 0, skippedCount, 0, "已在收集箱中", null, false);
+            return new BallDropOutcome(doneItems.Count, 0, skippedCount, 1,
+                doneItems.Count == 1 ? "已放入收集箱" : $"已把 {doneItems.Count} 项放入收集箱", moveRecord.Id, false);
+        }
+
+        if (string.Equals(zone, "library", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(libraryId))
+        {
+            var profile = profiles.FirstOrDefault(p => p.Id == libraryId)
+                ?? throw new GuixuException("所选托管库已不存在。");
+            var libRoot = Paths.Resolve(profile.Path);
+            Directory.CreateDirectory(libRoot);
+            var reserved = new HashSet<string>();
+            var rows = new List<PlanRow>();
+            var skipped = 0;
+            foreach (var full in distinct)
+            {
+                if (!File.Exists(full) || Files.IsLink(full))
+                {
+                    skipped++;
+                    continue;
+                }
+                var (sub, why) = ManagedRules.Classify(full, profile);
+                var targetDir = Path.Combine(libRoot, sub);
+                if (Paths.Same(Path.GetDirectoryName(full)!, targetDir))
+                {
+                    skipped++;
+                    continue;
+                }
+                var target = Files.FreeTarget(targetDir, Path.GetFileName(full), reserved, out var renamed);
+                var sig = Files.Signature(full);
+                rows.Add(new PlanRow
+                {
+                    Source = full, SourceRoot = Path.GetDirectoryName(full), Target = target,
+                    Signature = sig, Size = sig[0], Reason = $"{profile.Name} › {sub}（{why}）",
+                    Conflict = renamed ? "重名，已编号" : null,
+                });
+            }
+            if (rows.Count == 0)
+                return new BallDropOutcome(0, 0, skipped, 0, $"已在“{profile.Name}”中", null, false);
+            var record = _exclusive(() => Operations.Organize(new OrganizePlan { Root = libRoot, Rows = rows }, origin: $"悬浮球 · {profile.Name}"))!;
+            settings = SettingsStore.Load();
+            settings.TouchRecentLibrary(profile.Id);
+            SettingsStore.Save(settings);
+            var done = record.Items.Where(i => i.Status == OpStatus.Done && i.Target.Length > 0).ToList();
+            var destCount = done.Select(i => Path.GetDirectoryName(i.Target) ?? "").Distinct(StringComparer.OrdinalIgnoreCase).Count();
+            return new BallDropOutcome(done.Count, 0, skipped + (rows.Count - done.Count), destCount,
+                $"已归入“{profile.Name}”", record.Id, false);
+        }
+
+        // 默认：自动分类投放区
+        var effective = new AutomationSettings { DownloadMode = "auto", DispatchRules = settings.DispatchRules };
+        var autoRows = new List<PlanRow>();
+        var autoReserved = new HashSet<string>();
+        var touchedLibs = new List<string>();
+        int suggested = 0, skippedAuto = 0;
+
+        foreach (var full in distinct)
+        {
+            if (!File.Exists(full))
+            {
+                // 若拖入的是文件夹，不擅自拆散，也不丢弃：放进建议或跳过说明
+                skippedAuto++;
+                continue;
+            }
+            if (Files.IsLink(full))
+            {
+                skippedAuto++;
+                continue;
+            }
+            var decision = DispatchPlanner.Evaluate(full, effective, profiles);
+            var sourceDir = Path.GetDirectoryName(full)!;
+            if (decision.Rule is null || decision.Action is "stay" or "suggest")
+            {
+                // 没有自动规则命中或规则要求确认：绝不擅自移动，进入建议列表并点亮橙色确认角标
+                var fallbackGroup = FileGroups.Of(Files.Extension(Path.GetFileName(full)));
+                var suggestDir = decision.Rule is not null && !Paths.Same(sourceDir, decision.TargetDirectory)
+                    ? decision.TargetDirectory
+                    : Path.Combine(sourceDir, fallbackGroup);
+                var suggestTarget = Files.FreeTarget(suggestDir, Path.GetFileName(full), autoReserved, out _);
+                var label = decision.Library is not null
+                    ? $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}"
+                    : $"原位置 › {Path.GetFileName(suggestDir)}";
+                var reason = decision.Rule is null ? "未命中自动分流规则，请确认去向" : decision.Reason;
+                Suggestions.UpsertPending(full, "悬浮球", decision.Library?.Id, label, decision.TargetRoot, suggestTarget, reason);
+                suggested++;
+                continue;
+            }
+            if (Paths.Same(sourceDir, decision.TargetDirectory))
+            {
+                skippedAuto++;
+                continue;
+            }
+            var target = Files.FreeTarget(decision.TargetDirectory, Path.GetFileName(full), autoReserved, out var renamedAuto);
+            var sig = Files.Signature(full);
+            autoRows.Add(new PlanRow
+            {
+                Source = full, SourceRoot = sourceDir, Target = target,
+                Signature = sig, Size = sig[0], Reason = decision.Reason,
+                Conflict = renamedAuto ? "重名，已编号" : null,
+            });
+            if (decision.Library is not null)
+                touchedLibs.Add(decision.Library.Id);
+        }
+
+        if (suggested > 0)
+            OnSuggestionsChanged?.Invoke();
+
+        string? taskId = null;
+        int moved = 0, destinations = 0;
+        if (autoRows.Count > 0)
+        {
+            var record = _exclusive(() => Operations.Organize(new OrganizePlan { Root = "", Rows = autoRows }, origin: "悬浮球"))!;
+            var done = record.Items.Where(i => i.Status == OpStatus.Done && i.Target.Length > 0).ToList();
+            moved = done.Count;
+            if (moved > 0)
+            {
+                taskId = record.Id;
+                var dirs = done.Select(i => Path.GetDirectoryName(i.Target) ?? "").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                destinations = dirs.Count;
+                if (touchedLibs.Count > 0)
+                {
+                    settings = SettingsStore.Load();
+                    foreach (var libId in touchedLibs)
+                        settings.TouchRecentLibrary(libId);
+                    SettingsStore.Save(settings);
+                }
+            }
+        }
+
+        var summary = (moved, suggested) switch
+        {
+            (> 0, 0) => destinations == 1 ? $"已归入 1 个位置（{moved} 项）" : $"已归入 {destinations} 个位置",
+            (> 0, > 0) => $"已归入 {destinations} 个位置，{suggested} 项待确认",
+            (0, > 0) => suggested == 1 ? "未命中自动规则，已进建议列表" : $"{suggested} 个文件需确认去向",
+            _ => "已在目标位置，无需移动",
+        };
+        return new BallDropOutcome(moved, suggested, skippedAuto, destinations, summary, taskId, NeedsConfirm: suggested > 0);
+    }
+
+    /// <summary>最近整理或移动过的 5 个文件（只返回仍在目标位置的文件），供悬浮球快捷面板展示。</summary>
+    public List<RecentOrganizedItem> RecentOrganizedFiles(int limit = 5)
+    {
+        var items = new List<RecentOrganizedItem>(limit);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var record in Operations.History())
+        {
+            if (record.Kind is not (OpKind.Organize or OpKind.Move))
+                continue;
+            for (var i = record.Items.Count - 1; i >= 0; i--)
+            {
+                var entry = record.Items[i];
+                if (entry.Status != OpStatus.Done || string.IsNullOrEmpty(entry.Target) || !File.Exists(entry.Target))
+                    continue;
+                if (!seen.Add(entry.Target))
+                    continue;
+                var parentName = Path.GetFileName(Path.GetDirectoryName(entry.Target)?.TrimEnd('\\') ?? "") ?? "";
+                items.Add(new RecentOrganizedItem(entry.Target, Path.GetFileName(entry.Target), parentName, record.Id, record.Time));
+                if (items.Count >= limit)
+                    return items;
+            }
+        }
+        return items;
     }
 
     /// <summary>撤销恢复回监视目录的文件：加入排除清单，防止刚撤回又被监测移走。</summary>

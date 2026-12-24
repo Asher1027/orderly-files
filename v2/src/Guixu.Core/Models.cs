@@ -146,6 +146,7 @@ public sealed class SignatureConverter : JsonConverter<long[]>
 [JsonSerializable(typeof(LegacyImportReport))]
 [JsonSerializable(typeof(FavoriteList))]
 [JsonSerializable(typeof(TabState))]
+[JsonSerializable(typeof(BallPlacement))]
 [JsonSerializable(typeof(AutomationSettings))]
 internal sealed partial class GuixuJsonContext : JsonSerializerContext;
 

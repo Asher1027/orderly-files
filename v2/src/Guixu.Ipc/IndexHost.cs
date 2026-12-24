@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Guixu.Core;
 
 namespace Guixu.Ipc;
@@ -46,8 +47,116 @@ public sealed class IndexHost : IDisposable
 
     public IndexStatus Status() => new()
     {
-        Roots = Index.Roots(), Count = Index.Count, MemoryBytes = Index.MemoryBytes, Scanning = Scanning, Error = LastError,
+        Roots = Index.Roots(),
+        Count = Index.Count,
+        MemoryBytes = Index.MemoryBytes,
+        Scanning = Scanning,
+        LastScanned = Index.LastScannedUnix(),
+        Error = LastError,
     };
+
+    /// <summary>把操作引擎刚完成的路径变化即时反映到全局索引，并把整理/移动后的文件记为“最近整理过”优先排序。</summary>
+    public void SyncTask(TaskRecord record, bool undone)
+    {
+        try
+        {
+            var changes = new List<IndexChange>();
+            var markRecent = new List<string>();
+            foreach (var item in record.Items)
+            {
+                if (!undone && item.Status == OpStatus.Done)
+                {
+                    switch (item.Op)
+                    {
+                        case OpKind.Move or OpKind.Rename when item.Source.Length > 0 && item.Target.Length > 0:
+                            changes.Add(new IndexChange(IndexChangeKind.Rename, item.Source, item.Target));
+                            markRecent.Add(item.Target);
+                            break;
+                        case OpKind.Copy or OpKind.NewFile or OpKind.NewFolder or OpKind.Restore when item.Target.Length > 0:
+                            changes.Add(new IndexChange(IndexChangeKind.Upsert, item.Target));
+                            markRecent.Add(item.Target);
+                            break;
+                        case OpKind.Delete or OpKind.Purge or OpKind.SystemBin when item.Source.Length > 0:
+                            changes.Add(new IndexChange(IndexChangeKind.Delete, item.Source));
+                            break;
+                    }
+                }
+                else if (undone && item.Status == ItemStatus.Undone)
+                {
+                    if (item.Source.Length > 0 && Files.Exists(item.Source))
+                        changes.Add(new IndexChange(IndexChangeKind.Upsert, item.Source));
+                    if (item.Target.Length > 0 && !Files.Exists(item.Target))
+                        changes.Add(new IndexChange(IndexChangeKind.Delete, item.Target));
+                }
+            }
+            if (changes.Count > 0)
+                Index.Apply(changes);
+            foreach (var target in markRecent.Take(50))
+                Index.MarkUsed(target);
+        }
+        catch (Exception exception) when (Errors.IsExpected(exception))
+        {
+        }
+    }
+
+    /// <summary>
+    /// 首次尚未配置索引范围时，登记默认的用户文件夹、托管库和收藏夹，并在电脑空闲时后台完成首次全量扫描。
+    /// </summary>
+    public void EnsureDefaultRoots(IEnumerable<string> candidates, CancellationToken cancellation = default)
+    {
+        var resolved = candidates
+            .Where(p => !string.IsNullOrWhiteSpace(p) && Directory.Exists(p))
+            .Select(p => Paths.Resolve(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p.Length)
+            .ToList();
+        var kept = new List<string>();
+        foreach (var path in resolved)
+        {
+            if (kept.Any(parent => Paths.Same(path, parent) || Paths.IsRelativeTo(path, parent)))
+                continue;
+            kept.Add(path);
+            Index.AddRoot(path);
+        }
+        if (kept.Count == 0)
+            return;
+        _watcher.Start();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // 等待电脑短暂空闲（键鼠无输入 >= 3 秒，或最多等 20 秒后以低优先级开始），避免开机瞬间抢磁盘。
+                for (var waited = 0; waited < 20 && !cancellation.IsCancellationRequested; waited++)
+                {
+                    if (IdleMilliseconds() >= 3000)
+                        break;
+                    await Task.Delay(1000, cancellation);
+                }
+                if (!cancellation.IsCancellationRequested)
+                    await Rescan(null);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, cancellation);
+    }
+
+    private static uint IdleMilliseconds()
+    {
+        var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+        return GetLastInputInfo(ref info) ? unchecked((uint)Environment.TickCount - info.Time) : 5000;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint Size;
+        public uint Time;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
 
     public Task AddRoot(string path)
     {
