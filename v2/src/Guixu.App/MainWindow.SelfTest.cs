@@ -397,7 +397,7 @@ public sealed partial class MainWindow
             var (libsReply, libErr) = await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.SaveLibrary,
                 Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.CreateLibraryRequest
                 {
-                    Name = "图片目标", Path = autoPicTarget, Accept = "类型=图片", Flat = true,
+                    Name = "图片目标", Path = autoPicTarget, Accept = "类型=图片", AiDescription = "存放截图和设计图片", Flat = true,
                 }, Guixu.Ipc.IpcJson.Default.CreateLibraryRequest),
                 Guixu.Ipc.IpcJson.Default.LibrariesReply);
             if (libsReply is null)
@@ -419,7 +419,7 @@ public sealed partial class MainWindow
             await NextFrame();
             await Task.Delay(200);
             var overviewText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
-            if (!overviewText.Contains("第一步 · 目标文件夹") || !overviewText.Contains("第二步 · 监控文件夹") || !overviewText.Contains("图片目标") || !overviewText.Contains("● 自动归位中"))
+            if (!overviewText.Contains("AI 智能分流") || !overviewText.Contains("第一步 · 目标文件夹") || !overviewText.Contains("第二步 · 监控文件夹") || !overviewText.Contains("图片目标") || !overviewText.Contains("存放截图和设计图片") || !overviewText.Contains("● 自动归位中"))
                 return $"自动归档两步页渲染不完整：{overviewText[..Math.Min(350, overviewText.Length)]}";
 
             await OrganizeWatchNowAsync(watchId, "独立监控目录");

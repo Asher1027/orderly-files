@@ -82,6 +82,8 @@ public sealed partial class AutomationSettings
     /// <summary>撤销回下载文件夹的文件路径键，不再自动整理。</summary>
     [JsonPropertyName("download_excluded")] public List<string> DownloadExcluded { get; set; } = [];
     [JsonPropertyName("dispatch_rules")] public List<DispatchRule> DispatchRules { get; set; } = [];
+    /// <summary>AI 智能分流配置（通用 OpenAI 兼容接口 + DPAPI 加密 API Key）。</summary>
+    [JsonPropertyName("ai")] public AiDispatchConfig Ai { get; set; } = new();
 
     public bool IsPaused(DateTimeOffset now)
     {
@@ -227,7 +229,9 @@ public sealed record SimulationRow(
     string TargetPath,
     string Action,
     int DelayMinutes,
-    string Reason);
+    string Reason,
+    bool ByAi = false,
+    double? Confidence = null);
 
 /// <summary>分流与试运行规划器：不改动磁盘。</summary>
 public static class DispatchPlanner
@@ -239,12 +243,14 @@ public static class DispatchPlanner
         string TargetDirectory,
         string Action,
         int DelayMinutes,
-        string Reason);
+        string Reason,
+        bool ByAi = false,
+        double? Confidence = null);
 
     public static Decision Evaluate(string filePath, AutomationSettings settings, IReadOnlyList<Profile> profiles, DateTimeOffset? now = null)
     {
         var sourceDir = Path.GetDirectoryName(Path.GetFullPath(filePath))!;
-        var hasCustomTargetAccept = profiles.Any(p => !string.IsNullOrWhiteSpace(p.Accept) && Directory.Exists(p.Path));
+        var hasCustomTargetAccept = profiles.Any(p => Directory.Exists(p.Path) && (!string.IsNullOrWhiteSpace(p.Accept) || settings.Ai.Enabled));
 
         Decision? TryRule(DispatchRule rule)
         {
@@ -338,8 +344,112 @@ public static class DispatchPlanner
         return new Decision(null, null, sourceDir, sourceDir, "stay", 0, "未命中任何目标文件夹或分流规则，留在原处");
     }
 
-    /// <summary>对一个文件夹模拟一遍分流规则或某个托管库的规则，返回逐个文件的去向。</summary>
-    public static List<SimulationRow> Simulate(string folder, AutomationSettings settings, IReadOnlyList<Profile> profiles, string? profileId = null, DateTimeOffset? now = null)
+    /// <summary>
+    /// 批量分流评估：支持 hybrid（规则先秒分，未命中交 AI 批量分析）和 ai_first（AI 优先分析，未命中或失败回退规则）。
+    /// </summary>
+    public static Dictionary<string, Decision> EvaluateBatch(
+        IReadOnlyList<string> filePaths,
+        AutomationSettings settings,
+        IReadOnlyList<Profile> profiles,
+        AiRouter? aiRouter = null,
+        DateTimeOffset? now = null,
+        bool bypassAiCache = false)
+    {
+        var results = new Dictionary<string, Decision>(StringComparer.OrdinalIgnoreCase);
+        if (filePaths.Count == 0)
+            return results;
+
+        var aiConfig = settings.Ai ?? new AiDispatchConfig();
+        var aiReady = aiRouter is not null && AiRouter.IsReady(aiConfig, out _);
+        var aiFirst = aiReady && string.Equals(aiConfig.Strategy, "ai_first", StringComparison.OrdinalIgnoreCase);
+
+        Decision? ToAiDecision(string filePath, AiFileDecision ai)
+        {
+            if (string.Equals(ai.TargetLibraryId, AiRouter.StayTarget, StringComparison.OrdinalIgnoreCase) || ai.Confidence < 0.35)
+                return null;
+            var profile = profiles.FirstOrDefault(p => string.Equals(p.Id, ai.TargetLibraryId, StringComparison.OrdinalIgnoreCase) && Directory.Exists(p.Path));
+            if (profile is null)
+                return null;
+            var targetRoot = Paths.Resolve(profile.Path);
+            string targetDir;
+            if (profile.Flat)
+            {
+                targetDir = targetRoot;
+            }
+            else
+            {
+                var (sub, _) = ManagedRules.Classify(filePath, profile);
+                targetDir = Path.Combine(targetRoot, sub);
+            }
+            var threshold = Math.Clamp(aiConfig.ConfidenceThreshold, 0.35, 0.99);
+            var pct = (int)Math.Round(ai.Confidence * 100);
+            var action = settings.DownloadMode == "suggest" || ai.Confidence < threshold ? "suggest" : "auto";
+            var syntheticRule = new DispatchRule
+            {
+                Id = "ai-" + profile.Id,
+                Name = $"AI → {profile.Name}",
+                Condition = "AI 语义分析",
+                TargetLibraryId = profile.Id,
+                Action = action,
+                Enabled = true,
+            };
+            var reason = $"AI（{pct}%）：{ai.Reason}";
+            return new Decision(syntheticRule, profile, targetRoot, targetDir, action, 0, reason, ByAi: true, Confidence: ai.Confidence);
+        }
+
+        if (aiFirst)
+        {
+            var aiMap = aiRouter!.ClassifyBatch(filePaths, profiles, aiConfig, bypassCache: bypassAiCache);
+            foreach (var filePath in filePaths)
+            {
+                if (aiMap.TryGetValue(filePath, out var aiRes) && ToAiDecision(filePath, aiRes) is { } aiDecision)
+                {
+                    results[filePath] = aiDecision;
+                    continue;
+                }
+                var fallback = Evaluate(filePath, settings, profiles, now);
+                if (fallback.Action == "stay" && aiMap.TryGetValue(filePath, out var stayAi) && !string.IsNullOrWhiteSpace(stayAi.Reason))
+                    fallback = fallback with { Reason = $"AI 分析：{stayAi.Reason}", ByAi = true, Confidence = stayAi.Confidence };
+                results[filePath] = fallback;
+            }
+            return results;
+        }
+
+        // hybrid（默认）：精确规则先秒分，未命中的文件一次性打包交由 AI 分析
+        var unmatched = new List<string>();
+        foreach (var filePath in filePaths)
+        {
+            var d = Evaluate(filePath, settings, profiles, now);
+            results[filePath] = d;
+            if (d.Action == "stay")
+                unmatched.Add(filePath);
+        }
+
+        if (unmatched.Count > 0 && aiReady)
+        {
+            var aiMap = aiRouter!.ClassifyBatch(unmatched, profiles, aiConfig, bypassCache: bypassAiCache);
+            foreach (var filePath in unmatched)
+            {
+                if (!aiMap.TryGetValue(filePath, out var aiRes))
+                    continue;
+                if (ToAiDecision(filePath, aiRes) is { } aiDecision)
+                    results[filePath] = aiDecision;
+                else if (!string.IsNullOrWhiteSpace(aiRes.Reason))
+                    results[filePath] = results[filePath] with { Reason = $"AI 分析：{aiRes.Reason}", ByAi = true, Confidence = aiRes.Confidence };
+            }
+        }
+        return results;
+    }
+
+    /// <summary>对一个文件夹模拟一遍分流规则（含 AI 分析）或某个托管库的规则，返回逐个文件的去向。</summary>
+    public static List<SimulationRow> Simulate(
+        string folder,
+        AutomationSettings settings,
+        IReadOnlyList<Profile> profiles,
+        string? profileId = null,
+        DateTimeOffset? now = null,
+        AiRouter? aiRouter = null,
+        bool useAi = true)
     {
         var root = Paths.Resolve(folder, strict: true);
         if (!Directory.Exists(root))
@@ -347,10 +457,24 @@ public static class DispatchPlanner
         var results = new List<SimulationRow>();
         var reserved = new HashSet<string>();
         var selectedProfile = string.IsNullOrWhiteSpace(profileId) ? null : profiles.FirstOrDefault(p => p.Id == profileId);
-        foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos().OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase).Take(500))
+        var entries = new DirectoryInfo(root).EnumerateFileSystemInfos()
+            .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(500)
+            .Where(e => !e.Name.StartsWith('.') && Files.Suffix(e.Name).ToLowerInvariant() is not (".tmp" or ".part" or ".crdownload"))
+            .ToList();
+
+        Dictionary<string, Decision>? batchDecisions = null;
+        if (selectedProfile is null)
         {
-            if (entry.Name.StartsWith('.') || Files.Suffix(entry.Name).ToLowerInvariant() is ".tmp" or ".part" or ".crdownload")
-                continue;
+            var candidateFiles = entries
+                .Where(e => (e.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0)
+                .Select(e => e.FullName)
+                .ToList();
+            batchDecisions = EvaluateBatch(candidateFiles, settings, profiles, useAi ? aiRouter : null, now, bypassAiCache: true);
+        }
+
+        foreach (var entry in entries)
+        {
             if ((entry.Attributes & FileAttributes.Directory) != 0)
             {
                 results.Add(new SimulationRow(entry.FullName, "—", "留在原处", entry.FullName, "skip", 0, "子文件夹默认不自动移动"));
@@ -365,7 +489,7 @@ public static class DispatchPlanner
             {
                 var libRoot = Paths.Resolve(selectedProfile.Path);
                 var (sub, why) = ManagedRules.Classify(entry.FullName, selectedProfile);
-                var dir = Path.Combine(libRoot, sub);
+                var dir = selectedProfile.Flat ? libRoot : Path.Combine(libRoot, sub);
                 if (Paths.Same(Path.GetDirectoryName(entry.FullName)!, dir))
                 {
                     results.Add(new SimulationRow(entry.FullName, selectedProfile.Name, "已在目标中", entry.FullName, "stay", 0, "文件已在正确分类目录中"));
@@ -373,21 +497,24 @@ public static class DispatchPlanner
                 }
                 var target = Files.FreeTarget(dir, entry.Name, reserved, out _);
                 var action = selectedProfile.Hosting == "auto" ? "auto" : "suggest";
-                results.Add(new SimulationRow(entry.FullName, selectedProfile.Name, $"{selectedProfile.Name} › {sub}", target, action, 0, why));
+                var label = selectedProfile.Flat ? selectedProfile.Name : $"{selectedProfile.Name} › {sub}";
+                results.Add(new SimulationRow(entry.FullName, selectedProfile.Name, label, target, action, 0, why));
             }
             else
             {
-                var decision = Evaluate(entry.FullName, settings, profiles, now);
+                var decision = batchDecisions!.TryGetValue(entry.FullName, out var found)
+                    ? found
+                    : Evaluate(entry.FullName, settings, profiles, now);
                 if (decision.Action == "stay" || Paths.Same(Path.GetDirectoryName(entry.FullName)!, decision.TargetDirectory))
                 {
-                    results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? "兜底", "留在原处", entry.FullName, "stay", 0, decision.Reason));
+                    results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? (decision.ByAi ? "AI" : "兜底"), "留在原处", entry.FullName, "stay", 0, decision.Reason, decision.ByAi, decision.Confidence));
                     continue;
                 }
                 var target = Files.FreeTarget(decision.TargetDirectory, entry.Name, reserved, out _);
                 var label = decision.Library is not null
                     ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
                     : Path.GetFileName(decision.TargetDirectory);
-                results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? "", label, target, decision.Action, decision.DelayMinutes, decision.Reason));
+                results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? "", label, target, decision.Action, decision.DelayMinutes, decision.Reason, decision.ByAi, decision.Confidence));
             }
         }
         return results;

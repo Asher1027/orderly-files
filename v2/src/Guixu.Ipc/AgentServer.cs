@@ -366,6 +366,7 @@ public sealed class AgentServer
                 var accept = string.IsNullOrWhiteSpace(create.Accept) ? null : create.Accept.Trim();
                 if (accept is not null && accept is not ("*" or "全部"))
                     RuleMatcher.Parse(accept);
+                var aiDesc = string.IsNullOrWhiteSpace(create.AiDescription) ? null : create.AiDescription.Trim();
                 registry.Save(new Profile
                 {
                     Id = string.IsNullOrWhiteSpace(create.Id) ? Guid.NewGuid().ToString("N")[..12] : create.Id,
@@ -376,6 +377,7 @@ public sealed class AgentServer
                     Fallback = string.IsNullOrWhiteSpace(create.Fallback) ? "其他" : create.Fallback.Trim(),
                     Hosting = string.IsNullOrWhiteSpace(create.Hosting) ? "index_only" : create.Hosting,
                     Accept = accept,
+                    AiDescription = aiDesc,
                     Flat = create.Flat,
                 });
                 automation?.Reload();
@@ -447,6 +449,7 @@ public sealed class AgentServer
                 Fallback = profile.Fallback,
                 Hosting = profile.Hosting ?? "index_only",
                 Accept = profile.Accept,
+                AiDescription = profile.AiDescription,
                 Flat = profile.Flat,
                 Rules = profile.Rules.Count,
                 RuleItems = [.. profile.Rules.Select(r => new RuleDto { Name = r.Name, Match = r.Match })],
@@ -544,6 +547,29 @@ public sealed class AgentServer
             case AutomationMethods.SaveSettings:
                 var dto = request.Payload?.Deserialize(IpcJson.Default.AutomationSettingsDto) ?? new AutomationSettingsDto();
                 var current = automation.SettingsStore.Load();
+                var nextAi = current.Ai?.Clone() ?? new AiDispatchConfig();
+                if (dto.Ai is { } aiDto)
+                {
+                    nextAi.Enabled = aiDto.Enabled;
+                    nextAi.Strategy = aiDto.Strategy == "ai_first" ? "ai_first" : "hybrid";
+                    nextAi.Provider = string.IsNullOrWhiteSpace(aiDto.Provider) ? "deepseek" : aiDto.Provider.Trim();
+                    nextAi.BaseUrl = (aiDto.BaseUrl ?? "").Trim();
+                    nextAi.Model = (aiDto.Model ?? "").Trim();
+                    nextAi.ReadSnippet = aiDto.ReadSnippet;
+                    nextAi.ConfidenceThreshold = Math.Clamp(aiDto.ConfidenceThreshold, 0.35, 0.99);
+                    nextAi.TimeoutSeconds = Math.Clamp(aiDto.TimeoutSeconds, 5, 90);
+                    if (aiDto.ClearApiKey)
+                    {
+                        nextAi.ApiKeyProtected = null;
+                        nextAi.ApiKeyHint = null;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(aiDto.ApiKey))
+                    {
+                        var plain = aiDto.ApiKey.Trim();
+                        nextAi.ApiKeyProtected = AiSecretStore.Protect(plain);
+                        nextAi.ApiKeyHint = AiSecretStore.Mask(plain);
+                    }
+                }
                 var updated = new AutomationSettings
                 {
                     DownloadWatchEnabled = dto.DownloadWatchEnabled,
@@ -573,6 +599,7 @@ public sealed class AgentServer
                         TargetLibraryId = string.IsNullOrWhiteSpace(r.TargetLibraryId) ? DispatchRule.InPlaceTarget : r.TargetLibraryId,
                         Action = r.Action, DelayMinutes = r.DelayMinutes, Enabled = r.Enabled,
                     })],
+                    Ai = nextAi,
                 };
                 automation.SettingsStore.Save(updated);
                 onAutoStartChanged?.Invoke(updated.AutoStart);
@@ -642,15 +669,45 @@ public sealed class AgentServer
                 return request.Reply(IpcJson.Element(ReplyFor(automation.Operations, watchRec), IpcJson.Default.OpReply));
             case AutomationMethods.Simulate:
                 var sim = request.Payload?.Deserialize(IpcJson.Default.SimulateRequest) ?? new SimulateRequest();
-                var rows = DispatchPlanner.Simulate(sim.Folder, automation.SettingsStore.Load(), automation.Registry.Profiles, sim.ProfileId);
+                var simSettings = automation.SettingsStore.Load();
+                if (!string.IsNullOrWhiteSpace(sim.Folder) && Directory.Exists(sim.Folder))
+                {
+                    var matchedWatch = automation.WatchStore.LoadWatches().FirstOrDefault(x => Paths.Same(x.Source, sim.Folder));
+                    if (matchedWatch is not null)
+                        simSettings.DownloadMode = matchedWatch.Mode == "suggest" ? "suggest" : "auto";
+                }
+                var rows = DispatchPlanner.Simulate(
+                    sim.Folder,
+                    simSettings,
+                    automation.Registry.Profiles,
+                    sim.ProfileId,
+                    aiRouter: sim.UseAi == false ? null : automation.Ai,
+                    useAi: sim.UseAi != false);
                 return request.Reply(IpcJson.Element(new SimulateReply
                 {
                     Rows = [.. rows.Select(r => new SimulationRowDto
                     {
                         Source = r.Source, MatchedRule = r.MatchedRule, TargetLabel = r.TargetLabel,
                         TargetPath = r.TargetPath, Action = r.Action, DelayMinutes = r.DelayMinutes, Reason = r.Reason,
+                        ByAi = r.ByAi, Confidence = r.Confidence,
                     })],
                 }, IpcJson.Default.SimulateReply));
+            case AutomationMethods.TestAi:
+                var testReq = request.Payload?.Deserialize(IpcJson.Default.AiTestRequest) ?? new AiTestRequest();
+                var savedAi = automation.SettingsStore.Load().Ai ?? new AiDispatchConfig();
+                var probeConfig = new AiDispatchConfig
+                {
+                    Enabled = true,
+                    BaseUrl = string.IsNullOrWhiteSpace(testReq.BaseUrl) ? savedAi.BaseUrl : testReq.BaseUrl.Trim(),
+                    Model = string.IsNullOrWhiteSpace(testReq.Model) ? savedAi.Model : testReq.Model.Trim(),
+                    ApiKeyProtected = savedAi.ApiKeyProtected,
+                    TimeoutSeconds = testReq.TimeoutSeconds > 0 ? testReq.TimeoutSeconds : savedAi.TimeoutSeconds,
+                };
+                var outcome = automation.Ai.TestConnection(probeConfig, overridePlainApiKey: testReq.ApiKey);
+                return request.Reply(IpcJson.Element(new AiTestReply
+                {
+                    Ok = outcome.Ok, LatencyMs = outcome.LatencyMs, Message = outcome.Message,
+                }, IpcJson.Default.AiTestReply));
             case AutomationMethods.ImportLegacy:
                 if (dataDirectory is null)
                     throw new GuixuException("后台服务没有配置数据目录。");
@@ -706,6 +763,20 @@ public sealed class AgentServer
                         Id = r.Id, Name = r.Name, Condition = r.Condition, TargetLibraryId = r.TargetLibraryId,
                         Action = r.Action, DelayMinutes = r.DelayMinutes, Enabled = r.Enabled,
                     })],
+                    Ai = new AiConfigDto
+                    {
+                        Enabled = settings.Ai.Enabled,
+                        Strategy = settings.Ai.Strategy,
+                        Provider = settings.Ai.Provider,
+                        BaseUrl = settings.Ai.BaseUrl,
+                        Model = settings.Ai.Model,
+                        HasApiKey = settings.Ai.HasApiKey,
+                        ApiKeyHint = settings.Ai.ApiKeyHint,
+                        ReadSnippet = settings.Ai.ReadSnippet,
+                        ConfidenceThreshold = settings.Ai.ConfidenceThreshold,
+                        TimeoutSeconds = settings.Ai.TimeoutSeconds,
+                        LastError = automation.Ai.LastError,
+                    },
                 },
                 PendingSuggestions = automation.Suggestions.PendingCount(),
                 Paused = settings.IsPaused(DateTimeOffset.UtcNow),

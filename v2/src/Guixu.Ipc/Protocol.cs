@@ -121,6 +121,7 @@ public static class AutomationMethods
     public const string OrganizeDownloads = "automation.organizeDownloads";
     public const string OrganizeWatch = "automation.organizeWatch";
     public const string Simulate = "automation.simulate";
+    public const string TestAi = "automation.testAi";
     public const string ImportLegacy = "automation.importLegacy";
 }
 
@@ -225,6 +226,7 @@ public sealed class LibraryDto
     [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
     [JsonPropertyName("hosting")] public string Hosting { get; set; } = "index_only";
     [JsonPropertyName("accept")] public string? Accept { get; set; }
+    [JsonPropertyName("aiDescription")] public string? AiDescription { get; set; }
     [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonPropertyName("rules")] public int Rules { get; set; }
     [JsonPropertyName("ruleItems")] public List<RuleDto> RuleItems { get; set; } = [];
@@ -244,6 +246,7 @@ public sealed class CreateLibraryRequest
     [JsonPropertyName("fallback")] public string? Fallback { get; set; }
     [JsonPropertyName("hosting")] public string? Hosting { get; set; }
     [JsonPropertyName("accept")] public string? Accept { get; set; }
+    [JsonPropertyName("aiDescription")] public string? AiDescription { get; set; }
     [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonPropertyName("template")] public string? Template { get; set; }
     [JsonPropertyName("rules")] public List<RuleDto>? Rules { get; set; }
@@ -326,6 +329,40 @@ public sealed class AutomationSettingsDto
     [JsonPropertyName("onboardingShown")] public bool OnboardingShown { get; set; }
     [JsonPropertyName("pausedUntilUtc")] public string? PausedUntilUtc { get; set; }
     [JsonPropertyName("dispatchRules")] public List<DispatchRuleDto> DispatchRules { get; set; } = [];
+    [JsonPropertyName("ai")] public AiConfigDto? Ai { get; set; }
+}
+
+public sealed class AiConfigDto
+{
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("strategy")] public string Strategy { get; set; } = "hybrid";
+    [JsonPropertyName("provider")] public string Provider { get; set; } = "deepseek";
+    [JsonPropertyName("baseUrl")] public string BaseUrl { get; set; } = "https://api.deepseek.com/v1";
+    [JsonPropertyName("model")] public string Model { get; set; } = "deepseek-chat";
+    [JsonPropertyName("hasApiKey")] public bool HasApiKey { get; set; }
+    [JsonPropertyName("apiKeyHint")] public string? ApiKeyHint { get; set; }
+    /// <summary>仅写入时传给后台服务加密保存；读取响应中永远为空。</summary>
+    [JsonPropertyName("apiKey")] public string? ApiKey { get; set; }
+    [JsonPropertyName("clearApiKey")] public bool ClearApiKey { get; set; }
+    [JsonPropertyName("readSnippet")] public bool ReadSnippet { get; set; } = true;
+    [JsonPropertyName("confidenceThreshold")] public double ConfidenceThreshold { get; set; } = 0.75;
+    [JsonPropertyName("timeoutSeconds")] public int TimeoutSeconds { get; set; } = 25;
+    [JsonPropertyName("lastError")] public string? LastError { get; set; }
+}
+
+public sealed class AiTestRequest
+{
+    [JsonPropertyName("baseUrl")] public string BaseUrl { get; set; } = "";
+    [JsonPropertyName("model")] public string Model { get; set; } = "";
+    [JsonPropertyName("apiKey")] public string? ApiKey { get; set; }
+    [JsonPropertyName("timeoutSeconds")] public int TimeoutSeconds { get; set; } = 25;
+}
+
+public sealed class AiTestReply
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("latencyMs")] public int LatencyMs { get; set; }
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
 }
 
 public sealed class WatchDto
@@ -577,6 +614,7 @@ public sealed class SimulateRequest
 {
     [JsonPropertyName("folder")] public string Folder { get; set; } = "";
     [JsonPropertyName("profileId")] public string? ProfileId { get; set; }
+    [JsonPropertyName("useAi")] public bool? UseAi { get; set; }
 }
 
 public sealed class SimulationRowDto
@@ -588,6 +626,8 @@ public sealed class SimulationRowDto
     [JsonPropertyName("action")] public string Action { get; set; } = "";
     [JsonPropertyName("delayMinutes")] public int DelayMinutes { get; set; }
     [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+    [JsonPropertyName("byAi")] public bool ByAi { get; set; }
+    [JsonPropertyName("confidence")] public double? Confidence { get; set; }
 }
 
 public sealed class SimulateReply
@@ -849,6 +889,9 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(OrganizeApplyRequest))]
 [JsonSerializable(typeof(TabStateDto))]
 [JsonSerializable(typeof(AutomationSettingsDto))]
+[JsonSerializable(typeof(AiConfigDto))]
+[JsonSerializable(typeof(AiTestRequest))]
+[JsonSerializable(typeof(AiTestReply))]
 [JsonSerializable(typeof(AutomationStatusReply))]
 [JsonSerializable(typeof(WatchDto))]
 [JsonSerializable(typeof(PauseRequest))]

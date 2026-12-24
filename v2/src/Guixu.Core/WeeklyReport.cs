@@ -87,12 +87,14 @@ public static class ConfigPortability
         Favorites favorites,
         SmartFolderStore smartFolders)
     {
+        var exportedAutomation = automation.SettingsStore.Load();
+        exportedAutomation.Ai = exportedAutomation.Ai.WithoutSecrets();
         var bundle = new ConfigExportBundle
         {
             Schema = 1,
             ExportedAt = DateTime.Now.ToString("O"),
             Profiles = [.. registry.Profiles],
-            Automation = automation.SettingsStore.Load(),
+            Automation = exportedAutomation,
             Watches = automation.WatchStore.LoadWatches(),
             Favorites = [.. favorites.List().Select(f => f.Path)],
             SmartFolders = smartFolders.List(),
@@ -138,11 +140,18 @@ public static class ConfigPortability
         }
         registry.Write(mergedProfiles);
 
-        // 导入自动化与分流规则（出于安全考虑，导入的自动下载监测保持关闭，由用户按需重新确认开启）
+        // 导入自动化与分流规则（出于安全考虑，导入的自动下载监测保持关闭，并保留本机已加密保存的 AI API Key）
         if (bundle.Automation is not null)
         {
+            var existingAuto = automation.SettingsStore.Load();
             var imported = bundle.Automation;
             imported.DownloadWatchEnabled = false;
+            imported.Ai ??= new AiDispatchConfig();
+            if (string.IsNullOrWhiteSpace(imported.Ai.ApiKeyProtected) && !string.IsNullOrWhiteSpace(existingAuto.Ai.ApiKeyProtected))
+            {
+                imported.Ai.ApiKeyProtected = existingAuto.Ai.ApiKeyProtected;
+                imported.Ai.ApiKeyHint = existingAuto.Ai.ApiKeyHint;
+            }
             automation.SettingsStore.Save(imported);
         }
 

@@ -26,6 +26,8 @@ public sealed class Profile
     [JsonPropertyName("hosting")] public string? Hosting { get; set; }
     /// <summary>自动接收条件（供监控文件夹自动分流使用，如“类型=图片”“关键词=发票,合同”或“*”表示接收全部）。</summary>
     [JsonPropertyName("accept")] public string? Accept { get; set; }
+    /// <summary>给 AI 看的自然语言说明（如“存放大学课程PPT、实验报告、作业”），用于语义分流。</summary>
+    [JsonPropertyName("ai_description")] public string? AiDescription { get; set; }
     /// <summary>为 true 时文件直接放入该目标文件夹根目录，不额外建子目录；为 false 时按内部规则继续分子目录。</summary>
     [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
@@ -40,6 +42,7 @@ public sealed class Profile
         Fallback = Fallback,
         Hosting = Hosting,
         Accept = Accept,
+        AiDescription = AiDescription,
         Flat = Flat,
         Extra = Extra is null ? null : new(Extra),
     };

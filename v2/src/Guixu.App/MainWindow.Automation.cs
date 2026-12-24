@@ -211,8 +211,10 @@ public sealed partial class MainWindow
     {
         var p = _ui.P;
         var settings = _autoStatus?.Settings ?? new AutomationSettingsDto();
+        var ai = settings.Ai ?? new AiConfigDto();
         var watches = _autoStatus?.Watches ?? [];
-        var autoTargetCount = _libraries.Count(l => !string.IsNullOrWhiteSpace(l.Accept));
+        var autoTargetCount = _libraries.Count(l => !string.IsNullOrWhiteSpace(l.Accept) || (ai.Enabled && !string.IsNullOrWhiteSpace(l.AiDescription)));
+        var effectiveTargetCount = ai.Enabled ? _libraries.Count : autoTargetCount;
         var resolvedDl = settings.DownloadFolder;
         var watchesCoverDownload = !string.IsNullOrWhiteSpace(resolvedDl) && watches.Any(w => Same(w.Source, resolvedDl));
         var activeWatchCount = watches.Count(w => w.Enabled) + (settings.DownloadWatchEnabled && !watchesCoverDownload ? 1 : 0);
@@ -220,16 +222,23 @@ public sealed partial class MainWindow
         var panel = Ui.V(Space4);
 
         // 顶部状态指引卡
+        var aiSuffix = ai.Enabled ? "（规则 + AI 语义分析）" : "";
         var summaryTitle = _libraries.Count == 0
-            ? "两步开启自动归档：先设好目标文件夹，再选监控文件夹"
+            ? "两步开启自动归档：先设好多个目标文件夹，再选多个监控文件夹"
             : activeWatchCount == 0
                 ? $"已设好 {_libraries.Count} 个目标文件夹，去第二步添加监控文件夹即可自动归位"
-                : $"自动归档运行中：正监控 {activeWatchCount} 个文件夹 → 自动分流到 {_libraries.Count} 个目标文件夹";
+                : $"自动归档运行中：正监控 {activeWatchCount} 个文件夹 → 自动分流到 {_libraries.Count} 个目标文件夹{aiSuffix}";
         var summarySub = _libraries.Count == 0
-            ? "监控文件夹只要出现新文件（稳定 4 秒且未被占用），就会自动移入对应的目标文件夹，不需要手动整理。"
-            : "发现新文件自动按目标文件夹的接收条件移入对应目录；未命中的文件留在原处，每次移动均可按 Ctrl+Z 撤销。";
+            ? "支持同时监控多个文件夹并分流到多个目标文件夹；可配规则也可接入 AI 语义分析，无需手动整理。"
+            : "发现新文件稳定后自动移入对应目标文件夹；拿不准的进建议中心，每次移动均可按 Ctrl+Z 撤销。";
         var simQuick = _ui.Secondary("试运行预览", Glyph.Search);
-        simQuick.Click += async (_, _) => { _autoTab = "simulate"; await ShowPageAsync("automation"); };
+        simQuick.Click += async (_, _) =>
+        {
+            if (watches.Count > 0)
+                _simFolder = watches[0].Source;
+            _autoTab = "simulate";
+            await ShowPageAsync("automation");
+        };
         var hero = _ui.Card(Ui.Columns("auto,*,auto", Space3,
             _ui.Icon(activeWatchCount > 0 ? Glyph.Accept : Glyph.Automation, 20, activeWatchCount > 0 ? p.Success : p.Accent),
             Ui.V(2, _ui.Text(summaryTitle, bold: true), _ui.Caption(summarySub)),
@@ -238,14 +247,82 @@ public sealed partial class MainWindow
         hero.BorderBrush = Ui.Brush(Ui.Tint(p.Accent, 0x55));
         panel.Children.Add(hero);
 
+        // ── AI 智能分流配置卡 ─────────────────────────────────
+        var aiStatusChip = ai.Enabled
+            ? _ui.Chip($"● AI 已启用 · {ai.Model}", p.Success)
+            : _ui.Chip("未开启");
+        var aiStrategyChip = ai.Enabled
+            ? _ui.Chip(ai.Strategy == "ai_first" ? "AI 优先" : "混合模式（规则优先）", p.Accent)
+            : null;
+        var aiSnippetChip = ai.Enabled
+            ? _ui.Chip(ai.ReadSnippet ? "含轻量内容摘要" : "仅文件名与属性")
+            : null;
+        var aiHeaderRow = Ui.H(Space2, _ui.Subtitle("AI 智能分流"), aiStatusChip);
+        if (aiStrategyChip is not null)
+            aiHeaderRow.Children.Add(aiStrategyChip);
+        if (aiSnippetChip is not null)
+            aiHeaderRow.Children.Add(aiSnippetChip);
+
+        var aiDescText = ai.Enabled
+            ? (!string.IsNullOrWhiteSpace(ai.LastError)
+                ? $"最近调用异常：{ai.LastError}"
+                : $"阈值 {(int)Math.Round(ai.ConfidenceThreshold * 100)}%：高于阈值自动归位，低于阈值进建议中心；支持多个监控目录自动分析分流到多个目标文件夹。")
+            : "支持 DeepSeek / 通义千问 / 智谱 / Kimi / 硅基流动 / OpenAI 及本地 Ollama；开启后只需给每个目标文件夹写一句说明，AI 会自动判断新文件去哪。";
+        var aiDescBlock = _ui.Caption(aiDescText, !string.IsNullOrWhiteSpace(ai.LastError) && ai.Enabled ? p.Warning : (Color?)null);
+        aiDescBlock.TextWrapping = TextWrapping.Wrap;
+
+        var aiActions = Ui.H(Space1);
+        if (ai.Enabled)
+        {
+            var testBtn = _ui.Subtle("测试连接", Glyph.Refresh);
+            testBtn.Click += async (_, _) =>
+            {
+                ShowToast("正在测试 AI 接口连通性…", busy: true);
+                var (testReply, err) = await _agent.CallAsync(AutomationMethods.TestAi,
+                    IpcJson.Element(new AiTestRequest { BaseUrl = ai.BaseUrl, Model = ai.Model, TimeoutSeconds = ai.TimeoutSeconds }, IpcJson.Default.AiTestRequest),
+                    IpcJson.Default.AiTestReply);
+                if (testReply is null)
+                    ShowToast(err ?? "测试失败。", warning: true);
+                else
+                    ShowToast(testReply.Message, warning: !testReply.Ok);
+                await ShowPageAsync("automation");
+            };
+            var cfgBtn = _ui.Secondary("配置模型", Glyph.Settings);
+            cfgBtn.Click += async (_, _) => await ConfigureAiDialogAsync();
+            var offBtn = _ui.Subtle("关闭");
+            offBtn.Click += async (_, _) =>
+            {
+                settings.Ai = ai;
+                settings.Ai.Enabled = false;
+                if (await SaveAutomationSettingsAsync(settings))
+                {
+                    ShowToast("已关闭 AI 分流（仍保留固定规则分流）");
+                    await ShowPageAsync("automation");
+                }
+            };
+            aiActions.Children.Add(testBtn);
+            aiActions.Children.Add(cfgBtn);
+            aiActions.Children.Add(offBtn);
+        }
+        else
+        {
+            var setupBtn = _ui.Secondary("配置并开启 AI 分流", Glyph.Wand);
+            setupBtn.Click += async (_, _) => await ConfigureAiDialogAsync();
+            aiActions.Children.Add(setupBtn);
+        }
+        panel.Children.Add(_ui.Card(Ui.Columns("auto,*,auto", Space3,
+            _ui.Icon(Glyph.Wand, 20, ai.Enabled ? p.Success : p.Accent),
+            Ui.V(Space1, aiHeaderRow, aiDescBlock),
+            aiActions), Space3));
+
         // ── 第一步：目标文件夹 ───────────────────────────────
         var step1List = Ui.V(Space2);
         var addTargetBtn = _ui.Primary("添加目标文件夹", Glyph.Add);
         addTargetBtn.Click += async (_, _) => await EditTargetFolderDialogAsync(null);
         step1List.Children.Add(Ui.Columns("*,auto", Space2,
             Ui.V(2,
-                _ui.Subtitle("第一步 · 目标文件夹（文件自动去哪里）"),
-                _ui.Caption("提前选好几个存放文件夹，并设置每个文件夹自动接收哪类文件；可勾选“直接放入”，不额外建子目录。")),
+                _ui.Subtitle("第一步 · 目标文件夹（支持多个，决定文件自动去哪里）"),
+                _ui.Caption("提前选好几个存放文件夹，可写“AI 分流说明”让 AI 按语义归类，也可设固定接收规则；默认直接放入不建空子目录。")),
             addTargetBtn));
 
         if (_libraries.Count == 0)
@@ -254,7 +331,7 @@ public sealed partial class MainWindow
             firstBtn.Click += async (_, _) => await EditTargetFolderDialogAsync(null);
             step1List.Children.Add(_ui.Card(Ui.V(Space2,
                 _ui.Text("还没有设定目标文件夹", bold: true),
-                _ui.Caption("例如：新建“图片”“工作文档”“安装包”或“发票合同”几个目标文件夹，设置它们各自自动收哪类文件。"),
+                _ui.Caption("例如：添加“课程资料”“财务发票”“项目方案”“图片收藏”等多个目标文件夹，并写明每个文件夹放什么文件。"),
                 firstBtn), Space4));
         }
         else
@@ -263,9 +340,15 @@ public sealed partial class MainWindow
             {
                 var target = lib;
                 var hasAccept = !string.IsNullOrWhiteSpace(target.Accept);
-                var acceptChip = _ui.Chip(hasAccept ? $"自动接收：{FormatAcceptSummary(target.Accept)}" : "未设自动接收（点编辑设置）",
-                    hasAccept ? p.Success : p.Warning);
-                var modeChip = _ui.Chip(target.Flat ? "直接放入" : "内部分子目录");
+                var hasAiDesc = !string.IsNullOrWhiteSpace(target.AiDescription);
+                var chipsRow = Ui.H(Space2, _ui.Text(target.Name, FontSubtitle, bold: true));
+                if (hasAccept)
+                    chipsRow.Children.Add(_ui.Chip($"规则：{FormatAcceptSummary(target.Accept)}", p.Success));
+                if (hasAiDesc || (ai.Enabled && !hasAccept))
+                    chipsRow.Children.Add(_ui.Chip(hasAiDesc ? "AI 语义接收" : "AI 按目录名判断", p.Accent));
+                if (!hasAccept && !hasAiDesc && !ai.Enabled)
+                    chipsRow.Children.Add(_ui.Chip("未设接收条件（点编辑设置）", p.Warning));
+                chipsRow.Children.Add(_ui.Chip(target.Flat ? "直接放入" : "内部分子目录"));
 
                 var openBtn = _ui.Subtle("打开", Glyph.Open);
                 openBtn.Click += async (_, _) =>
@@ -289,11 +372,10 @@ public sealed partial class MainWindow
                     await ShowPageAsync("automation");
                 };
 
-                var left = Ui.Columns("auto,*", Space3,
-                    _ui.Icon(Glyph.Folder, 20, p.Accent),
-                    Ui.V(Space1,
-                        Ui.H(Space2, _ui.Text(target.Name, FontSubtitle, bold: true), acceptChip, modeChip),
-                        _ui.Caption(target.Path)));
+                var infoCol = Ui.V(Space1, chipsRow, _ui.Caption(target.Path));
+                if (hasAiDesc)
+                    infoCol.Children.Add(_ui.Caption($"AI 说明：{target.AiDescription}", p.Accent));
+                var left = Ui.Columns("auto,*", Space3, _ui.Icon(Glyph.Folder, 20, p.Accent), infoCol);
                 step1List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, left, Ui.H(Space1, openBtn, editBtn, removeBtn)), Space3));
             }
         }
@@ -305,8 +387,8 @@ public sealed partial class MainWindow
         addMonitorBtn.Click += async (_, _) => await AddWatchDialogAsync();
         step2List.Children.Add(Ui.Columns("*,auto", Space2,
             Ui.V(2,
-                _ui.Subtitle("第二步 · 监控文件夹（有新文件就自动移走）"),
-                _ui.Caption("把任意文件夹设为监控后，只要里面出现新文件，归序会在文件写入稳定后自动送进对应的目标文件夹。")),
+                _ui.Subtitle("第二步 · 监控文件夹（支持多个，有新文件就自动分析并移走）"),
+                _ui.Caption("把桌面、下载、微信接收、截图等多个文件夹设为监控后，只要出现新文件，写入稳定即自动分流到最匹配的目标文件夹。")),
             addMonitorBtn));
 
         // 常用来源快捷加入条
@@ -366,8 +448,8 @@ public sealed partial class MainWindow
                 Ui.V(Space1,
                     Ui.H(Space2, _ui.Text(DisplayName(resolvedDl), FontSubtitle, bold: true), statusChip),
                     _ui.Caption(resolvedDl),
-                    _ui.Caption(autoTargetCount > 0
-                        ? $"→ 自动分流到已设定的 {autoTargetCount} 个目标文件夹"
+                    _ui.Caption(effectiveTargetCount > 0
+                        ? $"→ 自动分流到已设定的 {effectiveTargetCount} 个目标文件夹{aiSuffix}"
                         : "→ 按高级分流规则自动分流")));
             step2List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, dlLeft, Ui.H(Space1, orgNow, toggleMode, disableDl)), Space3));
         }
@@ -385,7 +467,7 @@ public sealed partial class MainWindow
                     ? ("先给建议", p.Accent)
                     : ("● 自动归位中", p.Success);
             var routeText = isAutoDispatch
-                ? (autoTargetCount > 0 ? $"→ 自动分流到已设定的 {autoTargetCount} 个目标文件夹" : "→ 自动分流（走高级分流规则）")
+                ? (effectiveTargetCount > 0 ? $"→ 自动分流到已设定的 {effectiveTargetCount} 个目标文件夹{aiSuffix}" : "→ 自动分流（走高级分流规则）")
                 : (targetLib is not null
                     ? $"→ 固定归入目标文件夹「{targetLib.Name}」" + (targetLib.Flat ? "（直接放入）" : "（按规则分子目录）")
                     : "→ 目标文件夹已移除（请点编辑重选）");
@@ -394,6 +476,15 @@ public sealed partial class MainWindow
             var folderLabel = DisplayName(currentWatch.Source);
             var organizeNow = _ui.Secondary("立即整理现有文件", Glyph.Wand);
             organizeNow.Click += async (_, _) => await OrganizeWatchNowAsync(currentWatch.Id, folderLabel);
+
+            var simBtn = _ui.Subtle("试运行", Glyph.Search);
+            simBtn.Click += async (_, _) =>
+            {
+                _simFolder = currentWatch.Source;
+                _simProfileId = isAutoDispatch ? null : currentWatch.ProfileId;
+                _autoTab = "simulate";
+                await ShowPageAsync("automation");
+            };
 
             var toggleBtn = _ui.Subtle(currentWatch.Enabled ? "暂停" : "开启");
             toggleBtn.Click += async (_, _) =>
@@ -431,7 +522,7 @@ public sealed partial class MainWindow
                     Ui.H(Space2, _ui.Text(folderLabel, FontSubtitle, bold: true), _ui.Chip(statusText, statusColor)),
                     _ui.Caption(currentWatch.Source),
                     _ui.Caption(routeText, p.Accent)));
-            step2List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, left, Ui.H(Space1, organizeNow, toggleBtn, editBtn, removeBtn)), Space3));
+            step2List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, left, Ui.H(Space1, organizeNow, simBtn, toggleBtn, editBtn, removeBtn)), Space3));
         }
 
         if (!shownAnyWatch)
@@ -440,7 +531,7 @@ public sealed partial class MainWindow
             pickMonitorBtn.Click += async (_, _) => await AddWatchDialogAsync();
             step2List.Children.Add(_ui.Card(Ui.V(Space2,
                 _ui.Text("还没有添加监控文件夹", bold: true),
-                _ui.Caption("把桌面、下载、截图或微信接收文件夹设为监控后，新放进去的文件会自动归入第一步设好的目标文件夹。"),
+                _ui.Caption("把桌面、下载、截图或微信接收等多个文件夹设为监控后，新放进去的文件会自动分析并归入第一步设好的目标文件夹。"),
                 pickMonitorBtn), Space4));
         }
         panel.Children.Add(step2List);
@@ -448,9 +539,177 @@ public sealed partial class MainWindow
         return panel;
     }
 
+    private async Task ConfigureAiDialogAsync()
+    {
+        var p = _ui.P;
+        var settings = _autoStatus?.Settings ?? new AutomationSettingsDto();
+        var ai = settings.Ai ?? new AiConfigDto();
+        var selectedProvider = string.IsNullOrWhiteSpace(ai.Provider) ? "deepseek" : ai.Provider;
+
+        var enableToggle = new ToggleSwitch
+        {
+            Header = "AI 智能分流开关",
+            OffContent = "已关闭（仅按固定规则分流）",
+            OnContent = "已开启（支持多监控目录自动分析并分流到多个目标文件夹）",
+            IsOn = true,
+        };
+        var baseUrlBox = new TextBox
+        {
+            Header = "接口地址（OpenAI 兼容 Base URL）",
+            PlaceholderText = "例如 https://api.deepseek.com/v1 或 http://localhost:11434/v1",
+            Text = ai.BaseUrl,
+        };
+        var modelBox = new TextBox
+        {
+            Header = "模型名称",
+            PlaceholderText = "例如 deepseek-chat / qwen-plus / glm-4-flash / qwen2.5:7b",
+            Text = ai.Model,
+        };
+        var apiKeyBox = new PasswordBox
+        {
+            Header = "API Key（使用 Windows DPAPI 本地加密保存，导出配置时自动剔除）",
+            PlaceholderText = ai.HasApiKey
+                ? $"已安全加密保存（{ai.ApiKeyHint}），留空则保持不变"
+                : "云端模型必填；本地 Ollama 可留空",
+        };
+        var clearKeyCheck = new CheckBox
+        {
+            Content = "清除当前已保存的 API Key",
+            Visibility = ai.HasApiKey ? Visibility.Visible : Visibility.Collapsed,
+        };
+
+        var presetRow1 = Ui.H(Space1);
+        var presetRow2 = Ui.H(Space1);
+        for (var i = 0; i < AiRouter.Presets.Count; i++)
+        {
+            var preset = AiRouter.Presets[i];
+            var btn = _ui.Subtle(preset.Label);
+            ToolTipService.SetToolTip(btn, preset.Note);
+            btn.Click += (_, _) =>
+            {
+                selectedProvider = preset.Id;
+                if (preset.BaseUrl.Length > 0)
+                    baseUrlBox.Text = preset.BaseUrl;
+                if (preset.DefaultModel.Length > 0)
+                    modelBox.Text = preset.DefaultModel;
+                if (!preset.RequiresApiKey)
+                    apiKeyBox.PlaceholderText = "本地模型可留空；如需认证可填 API Key";
+            };
+            if (i < 4)
+                presetRow1.Children.Add(btn);
+            else
+                presetRow2.Children.Add(btn);
+        }
+
+        var strategyCombo = new ComboBox { Header = "与固定规则的协作方式", HorizontalAlignment = HorizontalAlignment.Stretch };
+        strategyCombo.Items.Add("混合模式（推荐）：精确规则先秒分，未命中交给 AI 语义分析");
+        strategyCombo.Items.Add("AI 优先模式：全部新文件先交 AI 判断，AI 不可用时回退规则");
+        strategyCombo.SelectedIndex = ai.Strategy == "ai_first" ? 1 : 0;
+
+        var thresholds = new[] { (0.65, "65%（更积极自动归位）"), (0.75, "75%（均衡推荐）"), (0.85, "85%（保守，拿不准进建议中心）") };
+        var thresholdCombo = new ComboBox { Header = "自动归位置信度阈值", HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (var (_, label) in thresholds)
+            thresholdCombo.Items.Add(label);
+        var bestIdx = 1;
+        var minDiff = double.MaxValue;
+        for (var i = 0; i < thresholds.Length; i++)
+        {
+            var diff = Math.Abs(thresholds[i].Item1 - ai.ConfidenceThreshold);
+            if (diff < minDiff) { minDiff = diff; bestIdx = i; }
+        }
+        thresholdCombo.SelectedIndex = bestIdx;
+
+        var snippetCheck = new CheckBox
+        {
+            Content = "允许只读提取文本/Office 文档前 600 字内容摘要提升分流准确率（不锁文件）",
+            IsChecked = ai.ReadSnippet,
+        };
+
+        var testStatus = _ui.Caption("点“测试连接”可先验证当前地址、模型与 Key 是否可用。");
+        testStatus.TextWrapping = TextWrapping.Wrap;
+        var testBtn = _ui.Secondary("测试连接", Glyph.Refresh);
+        testBtn.Click += async (_, _) =>
+        {
+            testBtn.IsEnabled = false;
+            testStatus.Text = "正在向模型发送连通性测试…";
+            testStatus.Foreground = Ui.Brush(p.TextSecondary);
+            var (reply, err) = await _agent.CallAsync(AutomationMethods.TestAi,
+                IpcJson.Element(new AiTestRequest
+                {
+                    BaseUrl = baseUrlBox.Text.Trim(),
+                    Model = modelBox.Text.Trim(),
+                    ApiKey = string.IsNullOrWhiteSpace(apiKeyBox.Password) ? null : apiKeyBox.Password.Trim(),
+                    TimeoutSeconds = ai.TimeoutSeconds,
+                }, IpcJson.Default.AiTestRequest),
+                IpcJson.Default.AiTestReply);
+            testBtn.IsEnabled = true;
+            if (reply is null)
+            {
+                testStatus.Text = err ?? "测试请求失败。";
+                testStatus.Foreground = Ui.Brush(p.Danger);
+            }
+            else
+            {
+                testStatus.Text = (reply.Ok ? "✓ " : "✗ ") + reply.Message;
+                testStatus.Foreground = Ui.Brush(reply.Ok ? p.Success : p.Danger);
+            }
+        };
+
+        var content = new ScrollViewer
+        {
+            MaxHeight = 560,
+            Content = Ui.V(Space2,
+                enableToggle,
+                _ui.Caption("一键填入常见服务商预设："),
+                presetRow1,
+                presetRow2,
+                baseUrlBox,
+                modelBox,
+                apiKeyBox,
+                clearKeyCheck,
+                strategyCombo,
+                thresholdCombo,
+                snippetCheck,
+                Ui.Columns("auto,*", Space2, testBtn, testStatus)),
+        };
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = "配置 AI 智能分流",
+            Content = content,
+            PrimaryButtonText = "保存 AI 设置",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = Root.ActualTheme,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            return;
+
+        settings.Ai = new AiConfigDto
+        {
+            Enabled = enableToggle.IsOn,
+            Strategy = strategyCombo.SelectedIndex == 1 ? "ai_first" : "hybrid",
+            Provider = selectedProvider,
+            BaseUrl = baseUrlBox.Text.Trim(),
+            Model = modelBox.Text.Trim(),
+            ApiKey = string.IsNullOrWhiteSpace(apiKeyBox.Password) ? null : apiKeyBox.Password.Trim(),
+            ClearApiKey = clearKeyCheck.IsChecked == true,
+            ReadSnippet = snippetCheck.IsChecked == true,
+            ConfidenceThreshold = thresholds[Math.Max(0, thresholdCombo.SelectedIndex)].Item1,
+            TimeoutSeconds = ai.TimeoutSeconds,
+        };
+        if (await SaveAutomationSettingsAsync(settings))
+        {
+            ShowToast(enableToggle.IsOn ? $"已开启 AI 智能分流（{settings.Ai.Model}）" : "已保存 AI 分流设置");
+            await ShowPageAsync("automation");
+        }
+    }
+
     private async Task EditTargetFolderDialogAsync(LibraryDto? existing)
     {
-        var nameBox = new TextBox { Header = "目标文件夹名称", PlaceholderText = "例如：图片收藏、工作文档、安装包", Text = existing?.Name ?? "" };
+        var aiEnabled = _autoStatus?.Settings.Ai?.Enabled == true;
+        var nameBox = new TextBox { Header = "目标文件夹名称", PlaceholderText = "例如：课程资料、财务发票、图片收藏", Text = existing?.Name ?? "" };
         var pathBox = new TextBox { Header = "目标文件夹路径", PlaceholderText = @"点右侧“选择文件夹…”直接选取，或输入路径", Text = existing?.Path ?? "" };
         var pathRow = FolderPathRow(pathBox, picked =>
         {
@@ -458,11 +717,19 @@ public sealed partial class MainWindow
                 nameBox.Text = Path.GetFileName(picked.TrimEnd('\\'));
         });
 
+        var aiDescBox = new TextBox
+        {
+            Header = "AI 分流说明（用自然语言告诉 AI 什么文件该进这里）",
+            PlaceholderText = "例如：存放大学课程PPT、实验报告、课后作业；或 报销发票、合同协议与电子回单",
+            TextWrapping = TextWrapping.Wrap,
+            Text = existing?.AiDescription ?? "",
+        };
+
         var acceptBox = new TextBox
         {
-            Header = "自动接收哪些文件（供监控文件夹自动分流）",
-            PlaceholderText = "例如：类型=图片 或 关键词=发票,合同 或 扩展名=pdf,docx 或 *",
-            Text = existing?.Accept ?? "类型=图片",
+            Header = "精确匹配规则（可选：填了优先秒分；留空则由 AI 按说明语义判断）",
+            PlaceholderText = "例如：类型=图片 或 关键词=发票,合同 或 扩展名=pdf,docx 或 *（可留空）",
+            Text = existing is not null ? (existing.Accept ?? "") : (aiEnabled ? "" : "类型=图片"),
         };
         var presetRow1 = Ui.H(Space1);
         foreach (var (label, cond) in new[]
@@ -484,7 +751,8 @@ public sealed partial class MainWindow
             ("压缩包", "类型=压缩包"),
             ("安装包", "扩展名=exe,msi,msix"),
             ("发票/合同", "关键词=发票,收据,合同,协议"),
-            ("全部文件(兜底)", "*"),
+            ("全部(兜底)", "*"),
+            ("留空(交给AI)", ""),
         })
         {
             var c = cond;
@@ -492,7 +760,7 @@ public sealed partial class MainWindow
             btn.Click += (_, _) => acceptBox.Text = c;
             presetRow2.Children.Add(btn);
         }
-        var condHint = _ui.Caption("支持：类型=图片 / 关键词=发票,合同 / 扩展名=pdf,zip / 大小=>100MB / *（兜底接收其余文件）；多条件用分号 ; 分隔。");
+        var condHint = _ui.Caption("混合模式：精确规则先 0 延迟命中；未命中或留空时由 AI 结合目录名、说明与已有文件自动判断。");
         condHint.TextWrapping = TextWrapping.Wrap;
 
         var flatCheck = new CheckBox
@@ -505,7 +773,11 @@ public sealed partial class MainWindow
         {
             XamlRoot = Root.XamlRoot,
             Title = existing is null ? "添加目标文件夹" : $"编辑目标文件夹 · {existing.Name}",
-            Content = Ui.V(Space2, pathRow, nameBox, _ui.Caption("点选常用接收类型（也可在下方自定义）："), presetRow1, presetRow2, acceptBox, condHint, flatCheck),
+            Content = new ScrollViewer
+            {
+                MaxHeight = 560,
+                Content = Ui.V(Space2, pathRow, nameBox, aiDescBox, _ui.Caption("精确规则快捷点选（可选）："), presetRow1, presetRow2, acceptBox, condHint, flatCheck),
+            },
             PrimaryButtonText = "保存目标文件夹",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
@@ -529,6 +801,7 @@ public sealed partial class MainWindow
             Fallback = existing?.Fallback ?? "其他",
             Hosting = existing?.Hosting ?? "index_only",
             Accept = acceptBox.Text.Trim(),
+            AiDescription = aiDescBox.Text.Trim(),
             Flat = flatCheck.IsChecked == true,
             Rules = existing?.RuleItems is { Count: > 0 } items ? items : null,
         }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
@@ -1101,7 +1374,7 @@ public sealed partial class MainWindow
                 await _agent.CallAsync(OrganizeMethods.SaveLibrary, IpcJson.Element(new CreateLibraryRequest
                 {
                     Id = library.Id, Name = library.Name, Path = library.Path, Standard = library.Standard,
-                    Fallback = library.Fallback, Hosting = next, Accept = library.Accept, Flat = library.Flat, Rules = library.RuleItems,
+                    Fallback = library.Fallback, Hosting = next, Accept = library.Accept, AiDescription = library.AiDescription, Flat = library.Flat, Rules = library.RuleItems,
                 }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
                 await LoadLibrariesAsync();
                 ShowToast($"已将“{library.Name}”设为{hostingModes[hostingCombo.SelectedIndex].Item2}");
@@ -1211,6 +1484,7 @@ public sealed partial class MainWindow
             Fallback = fallbackBox.Text.Trim(),
             Hosting = hostings[Math.Max(0, hostingCombo.SelectedIndex)].Item1,
             Accept = existing?.Accept,
+            AiDescription = existing?.AiDescription,
             Flat = existing?.Flat ?? false,
             Rules = parsedRules,
         }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
@@ -1230,12 +1504,13 @@ public sealed partial class MainWindow
     private UIElement BuildSimulateTab()
     {
         var p = _ui.P;
+        var aiEnabled = _autoStatus?.Settings.Ai?.Enabled == true;
         if (_simFolder.Length == 0)
             _simFolder = _autoStatus?.Settings.DownloadFolder ?? DefaultLocation().Folder ?? "";
         var folderBox = new TextBox { Header = "选择要模拟的文件夹（全程只读，不会移动任何文件）", Text = _simFolder };
         var scopeCombo = new ComboBox { Header = "使用的规则集", HorizontalAlignment = HorizontalAlignment.Stretch };
         var scopeIds = new List<string?> { null };
-        scopeCombo.Items.Add("全局分流规则（下载监测使用的规则）");
+        scopeCombo.Items.Add(aiEnabled ? "多目标自动分流（规则 + AI 语义分析）" : "多目标自动分流（目标条件与分流规则）");
         foreach (var lib in _libraries)
         {
             scopeIds.Add(lib.Id);
@@ -1243,14 +1518,23 @@ public sealed partial class MainWindow
         }
         scopeCombo.SelectedIndex = Math.Max(0, scopeIds.IndexOf(_simProfileId));
 
-        var runBtn = _ui.Primary("开始试运行", Glyph.Search);
+        var useAiCheck = new CheckBox
+        {
+            Content = aiEnabled ? $"启用 AI 参与本次试运行（{_autoStatus!.Settings.Ai!.Model}）" : "AI 智能分流未开启（可在“自动归档”页配置开启）",
+            IsChecked = aiEnabled,
+            IsEnabled = aiEnabled,
+        };
+
+        var runBtn = _ui.Primary(aiEnabled ? "开始 AI 试运行" : "开始试运行", Glyph.Search);
         runBtn.VerticalAlignment = VerticalAlignment.Bottom;
         runBtn.Click += async (_, _) =>
         {
             _simFolder = Environment.ExpandEnvironmentVariables(folderBox.Text.Trim().Trim('"'));
             _simProfileId = scopeIds[Math.Max(0, scopeCombo.SelectedIndex)];
+            if (useAiCheck.IsChecked == true && _simProfileId is null)
+                ShowToast("正在调用 AI 批量分析该目录文件…", busy: true);
             var (simReply, err) = await _agent.CallAsync(AutomationMethods.Simulate,
-                IpcJson.Element(new SimulateRequest { Folder = _simFolder, ProfileId = _simProfileId }, IpcJson.Default.SimulateRequest),
+                IpcJson.Element(new SimulateRequest { Folder = _simFolder, ProfileId = _simProfileId, UseAi = useAiCheck.IsChecked == true }, IpcJson.Default.SimulateRequest),
                 IpcJson.Default.SimulateReply);
             if (simReply is null)
             {
@@ -1261,19 +1545,23 @@ public sealed partial class MainWindow
             await ShowPageAsync("automation");
         };
 
-        var panel = Ui.V(Space3, _ui.Card(Ui.V(Space2, FolderPathRow(folderBox), Ui.Columns("*,auto", Space2, scopeCombo, runBtn)), Space4));
+        var panel = Ui.V(Space3, _ui.Card(Ui.V(Space2, FolderPathRow(folderBox), Ui.Columns("*,auto", Space2, scopeCombo, runBtn), useAiCheck), Space4));
         if (_simRows is not null)
         {
             var autoCount = _simRows.Count(r => r.Action == "auto");
             var suggestCount = _simRows.Count(r => r.Action == "suggest");
             var delayCount = _simRows.Count(r => r.Action == "delay");
             var stayCount = _simRows.Count(r => r.Action is "stay" or "skip");
-            panel.Children.Add(Ui.H(Space2,
+            var aiCount = _simRows.Count(r => r.ByAi);
+            var summaryRow = Ui.H(Space2,
                 _ui.Chip($"共 {_simRows.Count} 项", p.Accent),
                 _ui.Chip($"直接归位 {autoCount}", p.Success),
                 _ui.Chip($"进建议中心 {suggestCount}", p.Accent),
                 _ui.Chip($"延迟归位 {delayCount}", p.Warning),
-                _ui.Chip($"留在原处/跳过 {stayCount}")));
+                _ui.Chip($"留在原处/跳过 {stayCount}"));
+            if (aiCount > 0)
+                summaryRow.Children.Add(_ui.Chip($"AI 分析 {aiCount}", p.Accent));
+            panel.Children.Add(summaryRow);
 
             if (_simRows.Count == 0)
                 panel.Children.Add(_ui.Caption("这个文件夹里没有文件。"));
@@ -1288,11 +1576,15 @@ public sealed partial class MainWindow
                     _ => ("留在原处", p.TextSecondary),
                 };
                 var name = Path.GetFileName(row.Source);
+                var titleRow = Ui.H(Space2, _ui.Text(name, bold: true), _ui.Caption("→ " + row.TargetLabel, p.Accent));
+                if (row.ByAi)
+                {
+                    var pctText = row.Confidence is { } c ? $"AI {(int)Math.Round(c * 100)}%" : "AI";
+                    titleRow.Children.Add(_ui.Chip(pctText, p.Accent));
+                }
                 panel.Children.Add(_ui.Card(Ui.Columns("auto,*,auto", Space3,
                     _ui.KindIcon(FileKinds.Of(name, Directory.Exists(row.Source)), 28),
-                    Ui.V(2,
-                        Ui.H(Space2, _ui.Text(name, bold: true), _ui.Caption("→ " + row.TargetLabel, p.Accent)),
-                        _ui.Caption(row.Reason)),
+                    Ui.V(2, titleRow, _ui.Caption(row.Reason)),
                     _ui.Chip(badgeText, tone)), Space3));
             }
         }

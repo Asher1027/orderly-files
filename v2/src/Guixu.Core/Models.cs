@@ -150,6 +150,12 @@ public sealed class SignatureConverter : JsonConverter<long[]>
 [JsonSerializable(typeof(SmartFolderList))]
 [JsonSerializable(typeof(ConfigExportBundle))]
 [JsonSerializable(typeof(AutomationSettings))]
+[JsonSerializable(typeof(AiChatRequest))]
+[JsonSerializable(typeof(AiChatResponse))]
+[JsonSerializable(typeof(AiPromptPayload))]
+[JsonSerializable(typeof(AiDecisionEnvelope))]
+[JsonSerializable(typeof(AiDecisionItem))]
+[JsonSerializable(typeof(List<AiDecisionItem>))]
 internal sealed partial class GuixuJsonContext : JsonSerializerContext;
 
 internal static class GuixuJson
