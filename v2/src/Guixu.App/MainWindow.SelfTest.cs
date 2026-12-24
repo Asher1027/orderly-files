@@ -408,7 +408,7 @@ public sealed partial class MainWindow
             await SaveShotAsync(Path.ChangeExtension(reportPath, ".settings.png"));
             var settingsText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
             ClosePage();
-            return settingsText.Contains("后台常驻与系统通知") && settingsText.Contains("全局快速搜索索引") && settingsText.Contains("桌面悬浮球与全局快速搜索")
+            return settingsText.Contains("后台常驻、系统集成与回收区") && settingsText.Contains("全局快速搜索索引") && settingsText.Contains("桌面悬浮球与全局快速搜索") && settingsText.Contains("配置导出与导入")
                 ? null : "设置页渲染不完整";
         });
 
@@ -528,6 +528,150 @@ public sealed partial class MainWindow
                 Directory.Delete(ballInbox, recursive: true);
             await RefreshAsync();
             return null;
+        });
+
+        await Step("阶段4快速预览：压缩包目录树与 Office 独立隔离宿主（含崩溃/超时退回）", async () =>
+        {
+            var s4Dir = Path.Combine(root, "阶段4预览");
+            Directory.CreateDirectory(s4Dir);
+            var zipPath = Path.Combine(s4Dir, "示例包.zip");
+            using (var zf = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var ze = zf.CreateEntry("内部目录/说明.txt");
+                using var sw = new StreamWriter(ze.Open());
+                sw.Write("zip content");
+            }
+            var docxPath = Path.Combine(s4Dir, "年度汇报.docx");
+            using (var zf = System.IO.Compression.ZipFile.Open(docxPath, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var de = zf.CreateEntry("word/document.xml");
+                using var sw = new StreamWriter(de.Open());
+                sw.Write("<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body><w:p><w:r><w:t>归序阶段四独立宿主预览正文</w:t></w:r></w:p></w:body></w:document>");
+            }
+
+            // 1. 压缩包只读预览（不解压）
+            await OpenQuickPreviewAsync(new Guixu.App.Explorer.Entry(zipPath, "示例包.zip", false, new FileInfo(zipPath).Length, DateTime.Now));
+            await NextFrame();
+            var zipText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            CloseQuickPreview();
+            if (!zipText.Contains("内部目录/说明.txt") || Directory.Exists(Path.Combine(s4Dir, "内部目录")))
+                return $"压缩包预览异常：{zipText[..Math.Min(200, zipText.Length)]}";
+
+            // 2. Office 独立进程只读预览
+            await OpenQuickPreviewAsync(new Guixu.App.Explorer.Entry(docxPath, "年度汇报.docx", false, new FileInfo(docxPath).Length, DateTime.Now));
+            await NextFrame();
+            var officeText = string.Join("\n", Texts(QuickPreviewSlot.Content as Microsoft.UI.Xaml.DependencyObject));
+            CloseQuickPreview();
+            if (!officeText.Contains("归序阶段四独立宿主预览正文"))
+                return $"Office 独立预览宿主未提取正文：{officeText[..Math.Min(200, officeText.Length)]}";
+
+            // 3. 崩溃与超时隔离保护（主程序不受影响并给出退回说明）
+            var hangRes = await QuickPreviewPresenter.RunIsolatedHostAsync(docxPath, "--simulate-hang", timeoutMs: 350);
+            if (hangRes.Ok || !hangRes.FallbackNote.Contains("超时"))
+                return $"预览宿主超时隔离失败：{hangRes.FallbackNote}";
+
+            Directory.Delete(s4Dir, recursive: true);
+            return null;
+        });
+
+        await Step("批量重命名、智能文件夹与双栏视图移动", async () =>
+        {
+            var s4Work = Path.Combine(root, "阶段4操作");
+            var s4Right = Path.Combine(root, "阶段4右栏");
+            Directory.CreateDirectory(s4Work);
+            Directory.CreateDirectory(s4Right);
+            var r1 = Path.Combine(s4Work, "photo_a.txt");
+            var r2 = Path.Combine(s4Work, "photo_b.txt");
+            File.WriteAllText(r1, "1");
+            File.WriteAllText(r2, "2");
+
+            // 批量重命名预览 + 执行 + 整批撤销
+            var (brPrev, brErr) = await _agent.CallAsync(Guixu.Ipc.ToolMethods.BatchRenamePreview,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.BatchRenamePreviewRequest { Paths = [r1, r2], Find = "photo", Replace = "trip", NumberEnabled = true, NumberPrefix = "_", StartNumber = 1, Digits = 2 }, Guixu.Ipc.IpcJson.Default.BatchRenamePreviewRequest),
+                Guixu.Ipc.IpcJson.Default.BatchRenamePreviewReply);
+            if (brPrev is null || brPrev.Rows.Count != 2 || brPrev.Rows[0].NewName != "trip_a_01.txt")
+                return $"批量重命名预览失败：{brErr}";
+            var (brApply, _) = await _agent.CallAsync(Guixu.Ipc.ToolMethods.BatchRenameApply,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.BatchRenameApplyRequest { Rows = brPrev.Rows }, Guixu.Ipc.IpcJson.Default.BatchRenameApplyRequest),
+                Guixu.Ipc.IpcJson.Default.OpReply);
+            if (brApply is null || !File.Exists(Path.Combine(s4Work, "trip_a_01.txt")))
+                return "批量重命名未生效";
+            await UndoAsync(brApply.TaskId);
+            if (!File.Exists(r1) || !File.Exists(r2))
+                return "批量重命名整批撤销未还原";
+
+            // 智能文件夹保存与侧栏刷新
+            var (sfReply, _) = await _agent.CallAsync(Guixu.Ipc.SmartMethods.Save,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.SmartFolderDto { Id = "sf-selftest", Name = "自检文本", Query = ".txt" }, Guixu.Ipc.IpcJson.Default.SmartFolderDto),
+                Guixu.Ipc.IpcJson.Default.SmartFoldersReply);
+            if (sfReply is null || !sfReply.Items.Any(s => s.Id == "sf-selftest"))
+                return "智能文件夹保存失败";
+            await LoadSmartFoldersAsync();
+
+            // 双栏视图开启、左栏移到右栏与撤销
+            await NavigateAsync(new Location(s4Work, null));
+            await ToggleDualPaneAsync(s4Right);
+            if (!DualPaneOpen)
+                return "双栏视图未打开";
+            SelectPaths([r1]);
+            await TransferDualSelectionAsync(toLeft: false);
+            if (!File.Exists(Path.Combine(s4Right, "photo_a.txt")))
+                return "双栏移动到右栏失败";
+            await UndoAsync();
+            await ToggleDualPaneAsync(); // 关闭双栏恢复预览面板
+            await NavigateAsync(new Location(root, null));
+
+            Directory.Delete(s4Work, recursive: true);
+            Directory.Delete(s4Right, recursive: true);
+            await RefreshAsync();
+            return null;
+        });
+
+        await Step("工具与分析页（查重、空间分析、整理周报）与配置导出导入", async () =>
+        {
+            var s4Tools = Path.Combine(root, "阶段4分析");
+            Directory.CreateDirectory(s4Tools);
+            File.WriteAllText(Path.Combine(s4Tools, "dup1.txt"), "duplicate-body-content");
+            File.WriteAllText(Path.Combine(s4Tools, "dup2.txt"), "duplicate-body-content");
+
+            _dupScanFolder = s4Tools;
+            _spaceScanFolder = s4Tools;
+            var (dup, _) = await _agent.CallAsync(Guixu.Ipc.ToolMethods.Duplicates,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.DuplicateScanRequest { Roots = [s4Tools] }, Guixu.Ipc.IpcJson.Default.DuplicateScanRequest),
+                Guixu.Ipc.IpcJson.Default.DuplicateScanReply);
+            _dupResult = dup;
+            var (space, _) = await _agent.CallAsync(Guixu.Ipc.ToolMethods.Space,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.SpaceAnalyzeRequest { Folder = s4Tools, LargeThresholdMB = 1 }, Guixu.Ipc.IpcJson.Default.SpaceAnalyzeRequest),
+                Guixu.Ipc.IpcJson.Default.SpaceAnalyzeReply);
+            _spaceResult = space;
+            if (dup is null || dup.GroupCount != 1 || space is null || space.FileCount != 2)
+                return $"查重或空间分析结果异常：dup={dup?.GroupCount}, space={space?.FileCount}";
+
+            _toolsTab = "space";
+            await ShowPageAsync("tools");
+            await NextFrame();
+            await Task.Delay(200);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".tools.png"));
+            var spaceText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+
+            _toolsTab = "weekly";
+            await ShowPageAsync("tools");
+            await NextFrame();
+            var weeklyText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            ClosePage();
+
+            var cfgPath = Path.Combine(s4Tools, "backup.json");
+            var (exp, _) = await _agent.CallAsync(Guixu.Ipc.ToolMethods.ConfigExport,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = cfgPath }, Guixu.Ipc.IpcJson.Default.PathRequest),
+                Guixu.Ipc.IpcJson.Default.ConfigTransferReply);
+            var (imp, _) = await _agent.CallAsync(Guixu.Ipc.ToolMethods.ConfigImport,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = cfgPath }, Guixu.Ipc.IpcJson.Default.PathRequest),
+                Guixu.Ipc.IpcJson.Default.ConfigTransferReply);
+
+            Directory.Delete(s4Tools, recursive: true);
+            await RefreshAsync();
+            return spaceText.Contains("按文件类型分布") && weeklyText.Contains("近 7 天整理文件") && exp is not null && imp is not null
+                ? null : "工具分析页或配置导出导入校验失败";
         });
 
         // 截图：主窗口、时间线和回收区各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。

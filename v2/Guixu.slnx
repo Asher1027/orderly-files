@@ -6,6 +6,7 @@
     </Project>
     <Project Path="src/Guixu.Core/Guixu.Core.csproj" />
     <Project Path="src/Guixu.Ipc/Guixu.Ipc.csproj" />
+    <Project Path="src/Guixu.PreviewHost/Guixu.PreviewHost.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Guixu.Core.Tests/Guixu.Core.Tests.csproj" />

@@ -1,13 +1,25 @@
 using System.Buffers.Binary;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Text;
 
 namespace Guixu.Core;
 
+public sealed record ArchiveEntryInfo(string Path, long Size, long CompressedSize, bool IsDirectory);
+
 /// <summary>
-/// 快速预览要显示什么。Kind：text、image、pdf、folder、properties（只显示属性）。
-/// 图片只读出尺寸，解码交给界面；PDF 交给界面用系统的 PDF 渲染。
+/// 快速预览要显示什么。Kind：text、image、pdf、audio、video、archive、office、folder、properties（只显示属性）。
+/// 图片只读出尺寸，解码交给界面；PDF、音视频交给界面内嵌渲染；Office 交由独立进程 Guixu.PreviewHost 隔离预览。
 /// </summary>
-public sealed record PreviewResult(string Kind, string? Text, string Note, int Width = 0, int Height = 0, bool Truncated = false);
+public sealed record PreviewResult(
+    string Kind,
+    string? Text,
+    string Note,
+    int Width = 0,
+    int Height = 0,
+    bool Truncated = false,
+    List<ArchiveEntryInfo>? ArchiveEntries = null,
+    int ArchiveTotalCount = 0);
 
 /// <summary>
 /// 快速预览的读取部分，只读、有上限，可以在后台线程上调用。移植自 1.4.0 的 file_preview.py：
@@ -32,6 +44,31 @@ public static class FilePreview
         "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico",
     };
 
+    private static readonly HashSet<string> AudioTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mp3", "wav", "flac", "m4a", "aac", "ogg", "wma", "opus",
+    };
+
+    private static readonly HashSet<string> VideoTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v",
+    };
+
+    private static readonly HashSet<string> OfficeTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "docx", "doc", "xlsx", "xls", "pptx", "ppt", "rtf", "odt", "ods", "odp",
+    };
+
+    private static readonly HashSet<string> ZipArchiveTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "zip", "jar", "nupkg", "apk", "epub", "cbz",
+    };
+
+    private static readonly HashSet<string> OtherArchiveTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "rar", "7z", "bz2", "xz", "iso", "cab",
+    };
+
     public static PreviewResult Read(string path)
     {
         if (Directory.Exists(path))
@@ -43,13 +80,72 @@ public static class FilePreview
         var extension = Files.Extension(name);
         if (extension.Length == 0 && name.StartsWith('.'))
             extension = name[1..];
+        var lowerName = name.ToLowerInvariant();
         var result = TextTypes.Contains(extension) ? ReadText(path)
             : ImageTypes.Contains(extension) ? ReadImage(path, before[0])
             : extension == "pdf" ? new PreviewResult("pdf", null, "")
+            : AudioTypes.Contains(extension) ? new PreviewResult("audio", null, "音频文件，支持内嵌播放。")
+            : VideoTypes.Contains(extension) ? new PreviewResult("video", null, "视频文件，支持内嵌播放。")
+            : OfficeTypes.Contains(extension) ? new PreviewResult("office", null, "Office 文档，经独立预览宿主只读渲染。")
+            : ZipArchiveTypes.Contains(extension) ? ReadZipArchive(path)
+            : extension is "tar" or "tgz" || lowerName.EndsWith(".tar.gz", StringComparison.Ordinal) ? ReadTarArchive(path, extension == "tgz" || lowerName.EndsWith(".tar.gz", StringComparison.Ordinal))
+            : OtherArchiveTypes.Contains(extension) ? new PreviewResult("archive", null, $"压缩包格式 .{extension} 暂不支持直接展开列表，请用默认程序打开。", ArchiveEntries: [])
             : new PreviewResult("properties", null, "这种格式请用默认程序打开。");
         if (!Files.SameSignature(before, Files.Signature(path)))
             throw new GuixuException("读取过程中文件发生了变化，请重新选择。");
         return result;
+    }
+
+    private const int ArchiveEntryLimit = 500;
+
+    private static PreviewResult ReadZipArchive(string path)
+    {
+        try
+        {
+            using var stream = Open(path);
+            using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: false);
+            var total = archive.Entries.Count;
+            var entries = new List<ArchiveEntryInfo>(Math.Min(total, ArchiveEntryLimit));
+            foreach (var entry in archive.Entries.Take(ArchiveEntryLimit))
+            {
+                var isDir = entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\');
+                entries.Add(new ArchiveEntryInfo(entry.FullName, entry.Length, entry.CompressedLength, isDir));
+            }
+            var note = total > ArchiveEntryLimit
+                ? $"共 {total:N0} 项（仅列出前 {ArchiveEntryLimit} 项，只读不解压）。"
+                : $"共 {total:N0} 项（只读查看目录结构，不解压）。";
+            return new PreviewResult("archive", null, note, Truncated: total > ArchiveEntryLimit, ArchiveEntries: entries, ArchiveTotalCount: total);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return new PreviewResult("properties", null, "无法读取该压缩包目录结构（可能已加密或损坏），请用默认程序打开。");
+        }
+    }
+
+    private static PreviewResult ReadTarArchive(string path, bool gzipped)
+    {
+        try
+        {
+            using var file = Open(path);
+            using Stream input = gzipped ? new GZipStream(file, CompressionMode.Decompress, leaveOpen: false) : file;
+            using var reader = new TarReader(input, leaveOpen: false);
+            var entries = new List<ArchiveEntryInfo>();
+            var total = 0;
+            while (reader.GetNextEntry(copyData: false) is { } entry)
+            {
+                total++;
+                if (entries.Count < ArchiveEntryLimit)
+                    entries.Add(new ArchiveEntryInfo(entry.Name, entry.Length, entry.Length, entry.EntryType == TarEntryType.Directory));
+            }
+            var note = total > ArchiveEntryLimit
+                ? $"共 {total:N0} 项（仅列出前 {ArchiveEntryLimit} 项，只读不解压）。"
+                : $"共 {total:N0} 项（只读查看目录结构，不解压）。";
+            return new PreviewResult("archive", null, note, Truncated: total > ArchiveEntryLimit, ArchiveEntries: entries, ArchiveTotalCount: total);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return new PreviewResult("properties", null, "无法读取该压缩包目录结构，请用默认程序打开。");
+        }
     }
 
     private static FileStream Open(string path) => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

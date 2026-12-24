@@ -64,6 +64,12 @@ public sealed partial class AutomationSettings
     [JsonPropertyName("search_hotkey")] public string SearchHotkey { get; set; } = HotkeyParser.DefaultHotkey;
     /// <summary>是否已初始化过默认全局搜索范围。</summary>
     [JsonPropertyName("index_initialized")] public bool IndexInitialized { get; set; }
+    /// <summary>回收区保留天数（默认 30 天，可选 7 / 30 / 90）。</summary>
+    [JsonPropertyName("recycle_keep_days")] public int RecycleKeepDays { get; set; } = 30;
+    /// <summary>是否在系统文件夹右键菜单中添加“用归序打开”。</summary>
+    [JsonPropertyName("context_menu_enabled")] public bool ContextMenuEnabled { get; set; }
+    /// <summary>是否已展示过首次启动三步引导。</summary>
+    [JsonPropertyName("onboarding_shown")] public bool OnboardingShown { get; set; }
     /// <summary>最近使用的托管库编号（悬浮球展开时展示前两个有效库）。</summary>
     [JsonPropertyName("recent_library_ids")] public List<string> RecentLibraryIds { get; set; } = [];
     /// <summary>各显示器上的悬浮球位置记忆（按显示器设备名保存）。</summary>

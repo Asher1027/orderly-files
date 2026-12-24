@@ -128,7 +128,7 @@ public sealed partial class MainWindow
 
         UIElement subBody = _autoTab switch
         {
-            "dispatch" => BuildDispatchTab(),
+            "dispatch" => await BuildDispatchTabAsync(),
             "libraries" => BuildLibrariesTab(),
             "simulate" => BuildSimulateTab(),
             _ => await BuildSuggestionsTabAsync(),
@@ -360,7 +360,7 @@ public sealed partial class MainWindow
 
     // ── 2. 下载监测与分流规则 ────────────────────────────────
 
-    private UIElement BuildDispatchTab()
+    private async Task<UIElement> BuildDispatchTabAsync()
     {
         var p = _ui.P;
         var settings = _autoStatus?.Settings ?? new AutomationSettingsDto();
@@ -449,6 +449,28 @@ public sealed partial class MainWindow
                 Ui.H(Space2, _ui.Number($"#{index + 1}"), _ui.Text(rule.Name, bold: true), _ui.Chip(actionText, rule.Action == "delay" ? p.Warning : p.Accent)),
                 _ui.Caption($"条件：{rule.Condition}   →   去向：{targetName}"));
             panel.Children.Add(_ui.Card(Ui.Columns("*,auto", Space2, left, Ui.H(Space1, up, down, edit, del)), Space3));
+        }
+
+        // 常见来源预设（桌面、下载、截图、微信、QQ 一键探测与添加）
+        var (presetsReply, _) = await _agent.CallAsync(ToolMethods.Presets, null, IpcJson.Default.SourcePresetsReply);
+        if (presetsReply is { Presets.Count: > 0 })
+        {
+            var presetWrap = Ui.V(Space2,
+                _ui.Subtitle("常见来源预设"),
+                _ui.Caption("自动探测本机常用文件堆积位置；未探测到时可手动选择文件夹。"));
+            foreach (var preset in presetsReply.Presets)
+            {
+                var detected = preset.DetectedPath;
+                var presetName = preset.Name;
+                var btn = detected is not null ? _ui.Secondary("加入监测", Glyph.Add) : _ui.Subtle("手动指定", Glyph.Folder);
+                btn.Click += async (_, _) => await AddWatchDialogAsync(detected);
+                presetWrap.Children.Add(_ui.Card(Ui.Columns("*,auto", Space2,
+                    Ui.V(1,
+                        Ui.H(Space2, _ui.Text(presetName, bold: true), _ui.Chip(detected is not null ? "已探测" : "未探测到", detected is not null ? p.Success : p.TextTertiary)),
+                        _ui.Caption(detected ?? preset.Description)),
+                    btn), Space2));
+            }
+            panel.Children.Add(_ui.Card(presetWrap, Space3));
         }
 
         // 其他目录监测（1.4.0 watchers.json 兼容 + 常见来源预设）
@@ -554,15 +576,15 @@ public sealed partial class MainWindow
             await ShowPageAsync("automation");
     }
 
-    private async Task AddWatchDialogAsync()
+    private async Task AddWatchDialogAsync(string? prefillSource = null)
     {
         if (_libraries.Count == 0)
         {
-            ShowToast("请先在“托管库与规则”里创建一个目标托管库。", warning: true);
+            ShowToast("请先在“托管库与规则”中创建一个目标托管库。", warning: true);
             return;
         }
         var presets = Places.Common().Where(p => p.Name is "桌面" or "图片" or "下载").ToList();
-        var sourceBox = new TextBox { Header = "要监测的来源文件夹", Text = presets.FirstOrDefault()?.Path ?? "" };
+        var sourceBox = new TextBox { Header = "要监测的来源文件夹", Text = prefillSource ?? presets.FirstOrDefault()?.Path ?? "" };
         var presetRow = Ui.H(Space1);
         foreach (var preset in presets)
         {

@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Guixu.App.Design;
 using Guixu.App.Explorer;
 using Guixu.Core;
@@ -10,10 +12,26 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Data.Pdf;
+using Windows.Media.Core;
+using Windows.Media.Playback;
 using Windows.Storage.Streams;
 using static Guixu.App.Design.Tokens;
 
 namespace Guixu.App;
+
+internal sealed class IsolatedPreviewMeta
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("hasImage")] public bool HasImage { get; set; }
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("handlerName")] public string? HandlerName { get; set; }
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
+    [JsonPropertyName("text")] public string? Text { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+internal sealed record IsolatedPreviewOutcome(bool Ok, IsolatedPreviewMeta? Meta, byte[]? ImageBytes, string FallbackNote);
 
 /// <summary>
 /// 可复用的空格键快速预览控制器：供主窗口、全局快速搜索条和悬浮球最近文件列表共用。
@@ -39,13 +57,14 @@ internal sealed class QuickPreviewPresenter(
     private bool _raw;
     private PdfDocument? _pdf;
     private int _pdfPage;
+    private MediaPlayer? _mediaPlayer;
     private string _kind = "";
     private bool _pinnedTopmost;
     private bool _wasTopmostBeforePin;
 
     public Entry? CurrentEntry => _entry;
     public bool IsOpen => hostOverlay.Visibility == Visibility.Visible;
-    public bool IsScrollable => _kind is "text" or "pdf" or "folder";
+    public bool IsScrollable => _kind is "text" or "pdf" or "folder" or "archive" or "office";
 
     public void Close()
     {
@@ -54,6 +73,7 @@ internal sealed class QuickPreviewPresenter(
         _version++;
         _entry = null;
         _pdf = null;
+        ReleaseMedia();
         _kind = "";
         if (_pinnedTopmost && ownerWindow.AppWindow.Presenter is OverlappedPresenter presenter)
         {
@@ -63,6 +83,20 @@ internal sealed class QuickPreviewPresenter(
         slot.Content = null;
         hostOverlay.Visibility = Visibility.Collapsed;
         onClosed?.Invoke();
+    }
+
+    private void ReleaseMedia()
+    {
+        if (_mediaPlayer is null)
+            return;
+        try
+        {
+            _mediaPlayer.Pause();
+            _mediaPlayer.Source = null;
+            _mediaPlayer.Dispose();
+        }
+        catch { }
+        _mediaPlayer = null;
     }
 
     public async Task StepAsync(int delta)
@@ -98,6 +132,7 @@ internal sealed class QuickPreviewPresenter(
         _raw = false;
         _pdf = null;
         _pdfPage = 0;
+        ReleaseMedia();
         _kind = "";
         hostOverlay.Visibility = Visibility.Visible;
         RenderShell(entry, "正在加载预览…", new ProgressRing { IsActive = true, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
@@ -128,6 +163,15 @@ internal sealed class QuickPreviewPresenter(
                 break;
             case "pdf":
                 await RenderPdfAsync(entry, version);
+                break;
+            case "archive":
+                RenderArchive(entry, result);
+                break;
+            case "audio" or "video":
+                RenderMedia(entry, isVideo: result.Kind == "video");
+                break;
+            case "office":
+                await RenderOfficeIsolatedAsync(entry, version);
                 break;
             case "folder":
                 await RenderFolderAsync(entry, version);
@@ -548,6 +592,258 @@ internal sealed class QuickPreviewPresenter(
             Content = new Image { Source = bitmap, Stretch = Stretch.None, HorizontalAlignment = HorizontalAlignment.Center },
         };
         RenderShell(entry, $"第 {index + 1} 页，共 {_pdf.PageCount} 页 · {Format.Size(entry.Size)}", scroller, prevPage, nextPage, zoomOut, zoomIn);
+    }
+
+    private void RenderArchive(Entry entry, PreviewResult result)
+    {
+        var ui = getUi();
+        var p = ui.P;
+        var entries = result.ArchiveEntries ?? [];
+        if (entries.Count == 0)
+        {
+            RenderShell(entry, result.Note, PropertiesView(entry, result.Note));
+            return;
+        }
+
+        var list = Ui.V(2);
+        var header = new Border
+        {
+            Padding = new Thickness(Space3, Space2, Space3, Space2),
+            Background = Ui.Brush(p.SurfaceSunken),
+            CornerRadius = RadiusSmall,
+            Child = Ui.Columns("*,96,96", Space3, ui.Caption("内部路径（不解压）"), ui.Number("原大小"), ui.Number("压缩后")),
+        };
+        list.Children.Add(header);
+
+        foreach (var item in entries)
+        {
+            var kind = item.IsDirectory ? "folder" : FileKinds.Of(Path.GetFileName(item.Path.TrimEnd('/', '\\')), false);
+            var row = new Border
+            {
+                Padding = new Thickness(Space3, 5, Space3, 5),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                BorderBrush = Ui.Brush(Ui.Tint(p.Stroke, 0x80)),
+                Child = Ui.Columns("*,96,96", Space3,
+                    Ui.H(Space2, ui.KindIcon(kind, 20), ui.Text(item.Path, FontCaption)),
+                    ui.Number(item.IsDirectory ? "文件夹" : Format.Size(item.Size)),
+                    ui.Number(item.IsDirectory ? "" : Format.Size(item.CompressedSize))),
+            };
+            list.Children.Add(row);
+        }
+
+        var scroller = new ScrollViewer
+        {
+            Background = Ui.Brush(p.SurfaceContent),
+            Padding = new Thickness(Space6, Space4, Space6, Space4),
+            Content = list,
+        };
+        RenderShell(entry, $"{Format.Size(entry.Size)} · {result.Note}", scroller);
+    }
+
+    private void RenderMedia(Entry entry, bool isVideo)
+    {
+        var ui = getUi();
+        var p = ui.P;
+        ReleaseMedia();
+
+        var subtitleText = ui.Caption($"{(isVideo ? "视频" : "音频")} · {Format.Size(entry.Size)}");
+        var player = new MediaPlayer { AutoPlay = false };
+        _mediaPlayer = player;
+        var element = new MediaPlayerElement
+        {
+            AreTransportControlsEnabled = true,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            MinHeight = isVideo ? 360 : 120,
+        };
+        element.SetMediaPlayer(player);
+
+        player.MediaOpened += (sender, _) =>
+        {
+            var dur = sender.PlaybackSession.NaturalDuration;
+            var w = sender.PlaybackSession.NaturalVideoWidth;
+            var h = sender.PlaybackSession.NaturalVideoHeight;
+            ownerWindow.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_mediaPlayer != sender)
+                    return;
+                var durText = dur.TotalHours >= 1 ? dur.ToString(@"hh\:mm\:ss") : dur.ToString(@"mm\:ss");
+                subtitleText.Text = isVideo && w > 0
+                    ? $"视频 · {w} × {h} · 时长 {durText} · {Format.Size(entry.Size)}"
+                    : $"{(isVideo ? "视频" : "音频")} · 时长 {durText} · {Format.Size(entry.Size)}";
+            });
+        };
+
+        try
+        {
+            player.Source = MediaSource.CreateFromUri(new Uri(entry.Path));
+        }
+        catch (Exception ex)
+        {
+            ReleaseMedia();
+            RenderShell(entry, "无法内嵌播放此媒体文件。", PropertiesView(entry, ex.Message));
+            return;
+        }
+
+        var body = new Grid
+        {
+            Background = Ui.Brush(p.SurfaceSunken),
+            Padding = new Thickness(Space4),
+            RowDefinitions =
+            {
+                new RowDefinition { Height = GridLength.Auto },
+                new RowDefinition { Height = new GridLength(1, GridUnitType.Star) },
+            },
+        };
+        subtitleText.Margin = new Thickness(0, 0, 0, Space2);
+        body.Children.Add(subtitleText);
+        Grid.SetRow(element, 1);
+        body.Children.Add(element);
+
+        RenderShell(entry, $"{(isVideo ? "视频内嵌播放" : "音频内嵌播放")} · {Format.Size(entry.Size)}", body);
+    }
+
+    private async Task RenderOfficeIsolatedAsync(Entry entry, int version)
+    {
+        var outcome = await RunIsolatedHostAsync(entry.Path);
+        if (version != _version)
+            return;
+        if (!outcome.Ok || outcome.Meta is null)
+        {
+            RenderShell(entry, outcome.FallbackNote, PropertiesView(entry, outcome.FallbackNote));
+            return;
+        }
+
+        var ui = getUi();
+        var p = ui.P;
+        var stack = Ui.V(Space4);
+
+        if (outcome.Meta.HandlerName is { Length: > 0 } handler)
+            stack.Children.Add(ui.Chip($"系统预览组件：{handler}", p.Accent, Glyph.Info));
+
+        if (outcome.ImageBytes is { Length: > 0 } bmpBytes)
+        {
+            try
+            {
+                var bitmap = new BitmapImage();
+                using var stream = new InMemoryRandomAccessStream();
+                await stream.WriteAsync(bmpBytes.AsBuffer());
+                stream.Seek(0);
+                await bitmap.SetSourceAsync(stream);
+                if (version != _version)
+                    return;
+                stack.Children.Add(ui.Card(new Image
+                {
+                    Source = bitmap,
+                    Stretch = Stretch.Uniform,
+                    MaxHeight = 360,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                }, Space2));
+            }
+            catch { }
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.Meta.Text))
+        {
+            stack.Children.Add(ui.Card(new TextBlock
+            {
+                Text = outcome.Meta.Text,
+                FontSize = 13,
+                Foreground = Ui.Brush(p.TextPrimary),
+                TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+            }, Space4));
+        }
+
+        var scroller = new ScrollViewer
+        {
+            Background = Ui.Brush(p.SurfaceContent),
+            Padding = new Thickness(Space6, Space4, Space6, Space4),
+            Content = stack,
+        };
+        var subtitle = string.IsNullOrWhiteSpace(outcome.Meta.Summary)
+            ? $"独立预览宿主 · {Format.Size(entry.Size)}"
+            : $"{outcome.Meta.Summary} · {Format.Size(entry.Size)}";
+        RenderShell(entry, subtitle, scroller);
+    }
+
+    /// <summary>
+    /// 在独立子进程 Guixu.PreviewHost 中渲染 Office 预览与系统缩略图；超时或崩溃时自动终止子进程并退回属性视图。
+    /// </summary>
+    internal static async Task<IsolatedPreviewOutcome> RunIsolatedHostAsync(string filePath, string? extraArgs = null, int timeoutMs = 4500)
+    {
+        var hostExe = FindPreviewHostExecutable();
+        if (hostExe is null)
+            return new IsolatedPreviewOutcome(false, null, null, "未找到独立预览宿主程序，已退回属性视图。");
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "guixu-preview", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var metaFile = Path.Combine(tempDir, "meta.json");
+        var imgFile = Path.Combine(tempDir, "thumb.bmp");
+        try
+        {
+            var args = $"--file \"{filePath}\" --meta \"{metaFile}\" --image \"{imgFile}\"" + (string.IsNullOrWhiteSpace(extraArgs) ? "" : " " + extraArgs);
+            using var proc = Process.Start(new ProcessStartInfo(hostExe, args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            if (proc is null)
+                return new IsolatedPreviewOutcome(false, null, null, "无法启动独立预览宿主，已退回属性视图。");
+
+            using var cts = new CancellationTokenSource(timeoutMs);
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return new IsolatedPreviewOutcome(false, null, null, "预览组件响应超时，已安全终止并退回属性视图。");
+            }
+
+            if (proc.ExitCode != 0 || !File.Exists(metaFile))
+                return new IsolatedPreviewOutcome(false, null, null, "第三方预览宿主异常退出，主程序不受影响，已退回属性视图。");
+
+            var meta = JsonSerializer.Deserialize<IsolatedPreviewMeta>(await File.ReadAllTextAsync(metaFile));
+            byte[]? imageBytes = meta?.HasImage == true && File.Exists(imgFile) ? await File.ReadAllBytesAsync(imgFile) : null;
+            if (meta is null || !meta.Ok)
+                return new IsolatedPreviewOutcome(false, meta, null, meta?.Error ?? "此文档暂无可用预览，请用默认程序打开。");
+
+            return new IsolatedPreviewOutcome(true, meta, imageBytes, "");
+        }
+        catch (Exception ex)
+        {
+            return new IsolatedPreviewOutcome(false, null, null, "预览读取失败，已退回属性视图：" + ex.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    internal static string? FindPreviewHostExecutable()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        var beside = Path.Combine(baseDir, "Guixu.PreviewHost.exe");
+        if (File.Exists(beside))
+            return beside;
+        for (var dir = new DirectoryInfo(baseDir); dir is not null; dir = dir.Parent)
+        {
+            var art = Path.Combine(dir.FullName, "artifacts", "preview-host", "Guixu.PreviewHost.exe");
+            if (File.Exists(art))
+                return art;
+            var rel = Path.Combine(dir.FullName, "src", "Guixu.PreviewHost", "bin", "Release", "net10.0-windows", "win-x64", "Guixu.PreviewHost.exe");
+            if (File.Exists(rel))
+                return rel;
+            var dbg = Path.Combine(dir.FullName, "src", "Guixu.PreviewHost", "bin", "Debug", "net10.0-windows", "win-x64", "Guixu.PreviewHost.exe");
+            if (File.Exists(dbg))
+                return dbg;
+        }
+        return null;
     }
 
     private async Task RenderFolderAsync(Entry entry, int version)

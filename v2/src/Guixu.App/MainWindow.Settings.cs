@@ -78,7 +78,20 @@ public sealed partial class MainWindow
             OnContent = "静默归位，不弹通知横幅",
             IsOn = settings.DoNotDisturb,
         };
-        var saveResident = _ui.Primary("保存后台与通知设置", Glyph.Accept);
+        var contextMenuToggle = new ToggleSwitch
+        {
+            Header = "资源管理器右键菜单“用归序打开”",
+            OffContent = "关闭",
+            OnContent = "在文件夹右键菜单中添加“用归序打开”（仅当前用户，随时可关）",
+            IsOn = settings.ContextMenuEnabled,
+        };
+        var keepDaysCombo = new ComboBox { Header = "回收区保留天数", Width = 220 };
+        var keepOptions = new[] { 7, 30, 90 };
+        foreach (var d in keepOptions)
+            keepDaysCombo.Items.Add($"{d} 天（到期转入 Windows 回收站）");
+        keepDaysCombo.SelectedIndex = Math.Max(0, Array.IndexOf(keepOptions, settings.RecycleKeepDays));
+
+        var saveResident = _ui.Primary("保存后台、外壳与通知设置", Glyph.Accept);
         saveResident.Click += async (_, _) =>
         {
             settings.CloseToTray = closeTray.IsOn;
@@ -86,14 +99,19 @@ public sealed partial class MainWindow
             settings.AutoStart = autoStart.IsOn;
             settings.NotificationsEnabled = notifyEnable.IsOn;
             settings.DoNotDisturb = dndToggle.IsOn;
+            settings.ContextMenuEnabled = contextMenuToggle.IsOn;
+            settings.RecycleKeepDays = keepOptions[Math.Max(0, keepDaysCombo.SelectedIndex)];
             if (await SaveAutomationSettingsAsync(settings))
-                ShowToast("已保存后台与通知设置");
+                ShowToast("已保存后台、外壳与通知设置");
         };
+        var openGuide = _ui.Subtle("查看三步新手引导", Glyph.Info);
+        openGuide.Click += async (_, _) => await ShowOnboardingDialogAsync();
         panel.Children.Add(_ui.Card(Ui.V(Space3,
-            _ui.Subtitle("后台常驻与系统通知"),
+            _ui.Subtitle("后台常驻、系统集成与回收区"),
             Ui.Columns("*,*", Space4, closeTray, autoStart),
             Ui.Columns("*,*", Space4, notifyEnable, dndToggle),
-            saveResident), Space4));
+            Ui.Columns("*,*", Space4, contextMenuToggle, keepDaysCombo),
+            Ui.H(Space2, saveResident, openGuide)), Space4));
 
         // 2.5 桌面悬浮球与全局快速搜索热键
         var ballToggle = new ToggleSwitch
@@ -226,7 +244,48 @@ public sealed partial class MainWindow
         }
         panel.Children.Add(_ui.Card(indexPanel, Space4));
 
-        // 4. 手动导入 1.4.0 便携版数据
+        // 4. 配置导出导入（换机或重装恢复）
+        var defaultExport = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "guixu-config.json");
+        var bundleBox = new TextBox { PlaceholderText = @"配置文件路径，例如 D:\备份\guixu-config.json", Text = defaultExport, Width = 380 };
+        var exportBtn = _ui.Secondary("导出配置", Glyph.Copy);
+        exportBtn.Click += async (_, _) =>
+        {
+            var path = Environment.ExpandEnvironmentVariables(bundleBox.Text.Trim().Trim('"'));
+            if (path.Length == 0)
+                return;
+            var (res, err) = await _agent.CallAsync(ToolMethods.ConfigExport,
+                IpcJson.Element(new PathRequest { Path = path }, IpcJson.Default.PathRequest),
+                IpcJson.Default.ConfigTransferReply);
+            if (res is null) ShowToast(err ?? "导出配置失败。", warning: true);
+            else ShowToast($"已导出配置到 {res.Path}（托管库 {res.Profiles}、规则 {res.DispatchRules}、智能文件夹 {res.SmartFolders}）");
+        };
+        var importBundleBtn = _ui.Secondary("导入配置", Glyph.Download);
+        importBundleBtn.Click += async (_, _) =>
+        {
+            var path = Environment.ExpandEnvironmentVariables(bundleBox.Text.Trim().Trim('"'));
+            if (path.Length == 0)
+                return;
+            var (res, err) = await _agent.CallAsync(ToolMethods.ConfigImport,
+                IpcJson.Element(new PathRequest { Path = path }, IpcJson.Default.PathRequest),
+                IpcJson.Default.ConfigTransferReply);
+            if (res is null)
+            {
+                ShowToast(err ?? "导入配置失败。", warning: true);
+                return;
+            }
+            await LoadLibrariesAsync();
+            await LoadFavoritesAsync();
+            await LoadSmartFoldersAsync();
+            await LoadAutomationStatusAsync();
+            ShowToast($"已导入配置：托管库 {res.Profiles}、规则 {res.DispatchRules}、智能文件夹 {res.SmartFolders}（自动监测已默认停用以保安全）");
+            await ShowPageAsync("settings");
+        };
+        panel.Children.Add(_ui.Card(Ui.V(Space2,
+            _ui.Subtitle("配置导出与导入"),
+            _ui.Caption("把托管库、分流规则、收藏夹与智能文件夹导出为单个 JSON 文件，便于换电脑或重装系统恢复。"),
+            Ui.H(Space2, bundleBox, exportBtn, importBundleBtn)), Space4));
+
+        // 5. 手动导入 1.4.0 便携版数据
         var legacyBox = new TextBox { PlaceholderText = @"1.4.0 便携版“用户数据”目录路径（留空则用默认安装位置）", Width = 380 };
         var importCustom = _ui.Secondary("从指定目录导入 1.4.0 数据", Glyph.Download);
         importCustom.Click += async (_, _) => await RunLegacyImportAsync(legacyBox.Text.Trim().Trim('"'));
@@ -235,7 +294,49 @@ public sealed partial class MainWindow
             _ui.Caption("把归序 1.4.0 的托管库、监视设置、历史记录和标签复制进 2.0，原数据保留不动。"),
             Ui.H(Space2, legacyBox, importCustom)), Space4));
 
-        return PageLayout("设置", "归序 · 文件工作台（2.0）后台常驻、通知、全局索引与旧版数据迁移。", panel);
+        return PageLayout("设置", "归序 · 文件工作台（2.0）后台常驻、通知、全局索引、配置迁移与旧版数据导入。", panel);
+    }
+
+    private async Task ShowOnboardingDialogAsync()
+    {
+        var settings = _autoStatus?.Settings;
+        var enableDl = new CheckBox
+        {
+            Content = "开启下载文件夹监测（先给建议模式，不擅自移动）",
+            IsChecked = settings?.DownloadWatchEnabled ?? false,
+        };
+        var body = Ui.V(Space3,
+            _ui.Card(Ui.V(2,
+                _ui.Text("1. 常用位置与双栏整理", bold: true),
+                _ui.Caption("左侧已固定桌面、下载、文档等常用文件夹；随时可点顶部“双栏”（Ctrl+Shift+D）在两个文件夹间直接拖动整理。")), Space3),
+            _ui.Card(Ui.V(Space1,
+                _ui.Text("2. 下载文件夹智能整理", bold: true),
+                enableDl), Space3),
+            _ui.Card(Ui.V(2,
+                _ui.Text("3. 悬浮球拖入与 Alt+S 全局快搜", bold: true),
+                _ui.Caption("把任意文件拖到屏幕边缘悬浮球即可自动归位并 5 秒内一键撤销；任意界面按 Alt+S 立即搜索文件或输入“整理下载”执行命令。")), Space3));
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = "欢迎使用归序 2.0 · 文件工作台",
+            Content = body,
+            PrimaryButtonText = "开始使用",
+            CloseButtonText = "稍后",
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = Root.ActualTheme,
+        };
+        var choice = await dialog.ShowAsync();
+        if (settings is not null)
+        {
+            settings.OnboardingShown = true;
+            if (choice == ContentDialogResult.Primary && enableDl.IsChecked == true)
+            {
+                settings.DownloadWatchEnabled = true;
+                settings.DownloadMode = "suggest";
+            }
+            await SaveAutomationSettingsAsync(settings);
+        }
     }
 
     private async Task RunLegacyImportAsync(string? path)

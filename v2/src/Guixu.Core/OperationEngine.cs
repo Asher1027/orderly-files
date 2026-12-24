@@ -6,6 +6,7 @@ public static class OpKind
     public const string Move = "move";
     public const string Copy = "copy";
     public const string Rename = "rename";
+    public const string BatchRename = "batch_rename";
     public const string NewFolder = "new_folder";
     public const string NewFile = "new_file";
     /// <summary>删除到回收区。</summary>
@@ -23,7 +24,7 @@ public static class OpKind
 
     public static string Label(string? kind) => kind switch
     {
-        Move => "移动", Copy => "复制", Rename => "重命名", NewFolder => "新建文件夹", NewFile => "新建文件",
+        Move => "移动", Copy => "复制", Rename => "重命名", BatchRename => "批量重命名", NewFolder => "新建文件夹", NewFile => "新建文件",
         Delete => "删除", Restore => "恢复", Purge => "彻底删除", Organize => "整理", Expire => "到期转出", SystemBin => "移入 Windows 回收站", _ => "整理",
     };
 }
@@ -154,6 +155,66 @@ public sealed class OperationEngine
         else if (Files.Exists(target) && !Paths.Same(source, target))
             throw new GuixuException($"这个位置已经有名为“{name}”的文件或文件夹。");
         return Run(OpKind.Rename, Path.GetDirectoryName(source)!, [item], (record, index, current) => MoveEntry(record, index, current.Source, current.Target, null));
+    }
+
+    /// <summary>
+    /// 批量重命名：先记录一条统一日志（整批可按 Ctrl+Z 撤销），遇到批内目标与来源交叉（如 a↔b 或 1→2→3）时自动两阶段经临时名中转，避免假冲突。
+    /// </summary>
+    public TaskRecord BatchRename(IReadOnlyList<BatchRenameRow> rows, string? origin = null)
+    {
+        var ready = rows.Where(r => r.Status == "ready").ToList();
+        var items = new List<TaskItem>(ready.Count);
+        foreach (var row in ready)
+        {
+            var source = Path.GetFullPath(row.Source);
+            var target = Path.GetFullPath(row.Target);
+            var isFolder = Directory.Exists(source);
+            var item = Item(OpKind.Rename, source, target, isFolder, row.Signature.Length == 4 ? row.Signature : (Files.Exists(source) ? Files.Signature(source) : []));
+            if (!Files.Exists(source))
+                Skip(item, "文件或文件夹已不存在。");
+            else if (string.Equals(Path.GetFileName(source), Path.GetFileName(target), StringComparison.Ordinal))
+                Skip(item, "名称没有变化。");
+            items.Add(item);
+        }
+
+        // 若某一项的目标恰好是另一项的来源（例如 1->2, 2->3 或 a->b, b->a），先把这些来源全部改到同目录唯一临时名，再逐一落到最终名。
+        var active = items.Where(i => i.Status != OpStatus.Skipped).ToList();
+        var sourceKeys = active.Select(i => Paths.Key(i.Source)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var needsStaging = active.Any(i => sourceKeys.Contains(Paths.Key(i.Target)) && !Paths.Same(i.Source, i.Target));
+        var staged = new Dictionary<int, string>();
+        if (needsStaging)
+        {
+            for (var idx = 0; idx < items.Count; idx++)
+            {
+                var cur = items[idx];
+                if (cur.Status == OpStatus.Skipped)
+                    continue;
+                if (cur.Signature.Length == 4 && !Files.SameSignature(Files.Signature(cur.Source), cur.Signature))
+                    continue;
+                var dir = Path.GetDirectoryName(cur.Source)!;
+                var tempPath = Path.Combine(dir, $".guixu-ren-{Guid.NewGuid():N}");
+                _ops.RenameExclusive(cur.Source, tempPath);
+                staged[idx] = tempPath;
+            }
+        }
+
+        var parentRoot = items.FirstOrDefault()?.Source is { Length: > 0 } first ? Path.GetDirectoryName(first) ?? "" : "";
+        return Run(OpKind.BatchRename, parentRoot, items, (record, index, current) =>
+        {
+            if (staged.TryGetValue(index, out var tempSource))
+            {
+                if (Files.Exists(current.Target))
+                    throw Errors.Exists(current.Target);
+                MoveEntry(record, index, tempSource, current.Target, null);
+                FollowTags(current.Source, current.Target);
+                return;
+            }
+            if (current.Signature.Length == 4 && !Files.SameSignature(Files.Signature(current.Source), current.Signature))
+                throw new GuixuException("项目在预览之后发生了变化，未处理。");
+            if (Files.Exists(current.Target) && !Paths.Same(current.Source, current.Target))
+                throw new GuixuException($"目标位置已有名为“{Path.GetFileName(current.Target)}”的项目。");
+            MoveEntry(record, index, current.Source, current.Target, null);
+        }, origin: origin);
     }
 
     /// <summary>把一批文件和文件夹移到 destination。同盘只是改位置，跨盘先复制核对再删源。</summary>
@@ -401,6 +462,26 @@ public sealed class OperationEngine
         var restoredPaths = new List<string>();
         using (new ProcessLock(_lockPath))
         {
+            // 批量重命名存在环状或链式互换（例如 a↔b）时，撤销前先把各目标暂存到同目录临时名，再逐一还原。
+            Dictionary<int, string>? undoStaged = null;
+            if (record.Kind == OpKind.BatchRename && itemIndex is null)
+            {
+                var doneItems = record.Items.Select((it, idx) => (it, idx)).Where(x => x.it.Status == OpStatus.Done && x.it.Op == OpKind.Rename).ToList();
+                var targetKeys = doneItems.Select(x => Paths.Key(x.it.Target)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (doneItems.Any(x => targetKeys.Contains(Paths.Key(x.it.Source)) && !Paths.Same(x.it.Source, x.it.Target)))
+                {
+                    undoStaged = new Dictionary<int, string>();
+                    foreach (var (it, idx) in doneItems)
+                    {
+                        if (!Files.Exists(it.Target) || !SameEntry(it.Target, it.TargetSignature, it.Folder == true))
+                            continue;
+                        var temp = Path.Combine(Path.GetDirectoryName(it.Target)!, $".guixu-unren-{Guid.NewGuid():N}");
+                        _ops.RenameExclusive(it.Target, temp);
+                        undoStaged[idx] = temp;
+                    }
+                }
+            }
+
             for (var index = record.Items.Count - 1; index >= 0; index--)
             {
                 if (itemIndex is not null && index != itemIndex.Value)
@@ -410,7 +491,20 @@ public sealed class OperationEngine
                     continue;
                 try
                 {
-                    var backPath = UndoItem(record, index, item);
+                    string? backPath;
+                    if (undoStaged is not null && undoStaged.TryGetValue(index, out var tempSource))
+                    {
+                        if (Files.Exists(item.Source))
+                            throw new GuixuException("原位置已有同名项，未覆盖。");
+                        MoveEntry(record, index, tempSource, item.Source, null);
+                        FollowTags(item.Target, item.Source);
+                        item.RestoredSignature = Files.Signature(item.Source);
+                        backPath = item.Source;
+                    }
+                    else
+                    {
+                        backPath = UndoItem(record, index, item);
+                    }
                     item.Status = ItemStatus.Undone;
                     restored++;
                     if (!string.IsNullOrEmpty(backPath))

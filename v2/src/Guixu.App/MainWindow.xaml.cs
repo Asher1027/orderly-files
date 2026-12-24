@@ -180,6 +180,7 @@ public sealed partial class MainWindow : Window
         AgentText.Text = error ?? $"后台服务 {ping?.Version} 已连接";
         await LoadFavoritesAsync();
         await LoadLibrariesAsync();
+        await LoadSmartFoldersAsync();
         await LoadTagSummaryAsync();
         await LoadAutomationStatusAsync();
         _indexStatus = (await _agent.CallAsync(Methods.IndexStatus, null, IpcJson.Default.IndexStatus)).Value;
@@ -191,6 +192,8 @@ public sealed partial class MainWindow : Window
             ShowToast($"全局搜索热键 {_autoStatus.SearchHotkeyDisplay} 已被其他程序占用，可在“设置”中更换。", warning: true);
         UpdateStatus();
         FileList.Focus(FocusState.Programmatic);
+        if (_options.SelfTest is null && _autoStatus is { Settings.OnboardingShown: false })
+            await ShowOnboardingDialogAsync();
         if (_options.SelfTest is { } report)
             await SelfTestAsync(report);
     }
@@ -209,7 +212,10 @@ public sealed partial class MainWindow : Window
         FileList.ItemsSource = null;
         FileList.ItemsSource = _entries;
         Reselect(selected.ToHashSet(StringComparer.OrdinalIgnoreCase));
-        UpdatePreview();
+        if (_dualPaneOpen)
+            RenderDualPaneHost();
+        else
+            UpdatePreview();
         if (OrganizeOpen)
             RenderOrganizeDrawer(loading: false);
         if (QuickPreviewOpen && _quickEntry is { } previewing)
@@ -785,6 +791,7 @@ public sealed partial class MainWindow : Window
             (VirtualKey.Up, false, true) => GoUpAsync,
             (VirtualKey.F5, _, _) => RefreshAsync,
             (VirtualKey.N, true, false) when Down(VirtualKey.Shift) => NewFolderAsync,
+            (VirtualKey.D, true, false) when Down(VirtualKey.Shift) => () => ToggleDualPaneAsync(),
             (VirtualKey.Z, true, false) => () => UndoAsync(),
             _ => null,
         };
@@ -803,7 +810,7 @@ public sealed partial class MainWindow : Window
             (VirtualKey.Space, false) => ToggleQuickPreviewAsync,
             (VirtualKey.Enter, false) => OpenSelectionAsync,
             (VirtualKey.Delete, _) => Down(VirtualKey.Shift) ? new Func<Task>(PurgeSelectionAsync) : DeleteSelectionAsync,
-            (VirtualKey.F2, false) => () => BeginRenameAsync(),
+            (VirtualKey.F2, false) => () => Selected().Count > 1 ? OpenBatchRenameDrawerAsync(SelectedPaths()) : BeginRenameAsync(),
             (VirtualKey.C, true) => () => ToClipboardAsync(cut: false),
             (VirtualKey.X, true) => () => ToClipboardAsync(cut: true),
             (VirtualKey.V, true) => PasteAsync,
@@ -875,6 +882,8 @@ public sealed partial class MainWindow : Window
 
     private void UpdatePreview()
     {
+        if (_dualPaneOpen)
+            return;
         var version = ++_previewVersion;
         var p = _ui.P;
         var selected = Selected();

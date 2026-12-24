@@ -18,6 +18,7 @@ public sealed partial class MainWindow
 {
     private List<PlaceDto> _favorites = [];
     private List<LibraryDto> _libraries = [];
+    private List<SmartFolderDto> _smartFolders = [];
     private List<TagCountDto> _tagSummary = [];
     private readonly HashSet<string> _expandedTree = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<string>> _treeChildren = new(StringComparer.OrdinalIgnoreCase);
@@ -184,6 +185,70 @@ public sealed partial class MainWindow
         BuildSidebar();
     }
 
+    // ── 智能文件夹 ───────────────────────────────────────────
+
+    private async Task LoadSmartFoldersAsync()
+    {
+        var (reply, _) = await _agent.CallAsync(SmartMethods.List, null, IpcJson.Default.SmartFoldersReply);
+        _smartFolders = reply?.Items ?? [];
+        BuildSidebar();
+    }
+
+    private async Task SaveCurrentSearchAsSmartFolderAsync()
+    {
+        var query = _current?.Query;
+        if (string.IsNullOrWhiteSpace(query))
+            return;
+        var nameBox = new TextBox { Header = "智能文件夹名称", Text = query, PlaceholderText = "例如：最近 7 天的 PDF" };
+        var queryBox = new TextBox { Header = "搜索条件", Text = query };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = "保存为智能文件夹",
+            Content = Ui.V(Space2, nameBox, queryBox),
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = Root.ActualTheme,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            return;
+        var (reply, err) = await _agent.CallAsync(SmartMethods.Save,
+            IpcJson.Element(new SmartFolderDto { Name = nameBox.Text.Trim(), Query = queryBox.Text.Trim(), ScopeFolder = _current?.SearchScope }, IpcJson.Default.SmartFolderDto),
+            IpcJson.Default.SmartFoldersReply);
+        if (reply is null)
+        {
+            ShowToast(err ?? "保存智能文件夹失败。", warning: true);
+            return;
+        }
+        _smartFolders = reply.Items;
+        BuildSidebar();
+        ShowToast($"已保存智能文件夹“{nameBox.Text.Trim()}”");
+    }
+
+    private MenuFlyout SmartFolderContextMenu(SmartFolderDto smart)
+    {
+        var menu = new MenuFlyout();
+        var openTab = new MenuFlyoutItem { Text = "在新标签页中打开", Icon = new FontIcon { Glyph = Glyph.Add } };
+        openTab.Click += async (_, _) => await NewTabAsync(new Location(null, smart.Query, SearchScope: smart.ScopeFolder));
+        menu.Items.Add(openTab);
+        var remove = new MenuFlyoutItem { Text = "删除智能文件夹", Icon = new FontIcon { Glyph = Glyph.Delete } };
+        remove.Click += async (_, _) =>
+        {
+            var (reply, _) = await _agent.CallAsync(SmartMethods.Delete,
+                IpcJson.Element(new PathRequest { Path = smart.Id }, IpcJson.Default.PathRequest),
+                IpcJson.Default.SmartFoldersReply);
+            if (reply is not null)
+            {
+                _smartFolders = reply.Items;
+                BuildSidebar();
+                ShowToast($"已移除智能文件夹“{smart.Name}”");
+            }
+        };
+        menu.Items.Add(remove);
+        return menu;
+    }
+
     // ── 侧栏绘制 ─────────────────────────────────────────────
 
     private void BuildSidebar()
@@ -305,7 +370,28 @@ public sealed partial class MainWindow
             }
         }
 
-        // 4. 标签
+        // 4. 智能文件夹
+        if (_smartFolders.Count > 0)
+        {
+            SidebarTop.Children.Add(_ui.SidebarHeading("智能文件夹"));
+            foreach (var smart in _smartFolders)
+            {
+                var sf = smart;
+                var selected = _page.Length == 0 && string.Equals(_current?.Query, sf.Query, StringComparison.OrdinalIgnoreCase);
+                var item = _ui.SidebarItem(Glyph.Star, sf.Name, selected, iconColor: p.Accent);
+                ToolTipService.SetToolTip(item, $"搜索条件：{sf.Query}");
+                var loc = new Location(null, sf.Query, SearchScope: sf.ScopeFolder);
+                var visual = Clickable(item, () => NavigateAsync(loc), null, loc);
+                visual.RightTapped += (_, args) =>
+                {
+                    args.Handled = true;
+                    SmartFolderContextMenu(sf).ShowAt(visual, args.GetPosition(visual));
+                };
+                SidebarTop.Children.Add(visual);
+            }
+        }
+
+        // 5. 标签
         if (_tagSummary.Count > 0)
         {
             SidebarTop.Children.Add(_ui.SidebarHeading("标签"));
@@ -330,6 +416,7 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(autoItem, "建议中心、下载监测与分流规则；也可把文件拖到这里按分流规则自动分类");
         AttachAutoClassifyDropTarget(autoItem);
         SidebarBottom.Children.Add(autoItem);
+        SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.Drive, "工具与分析", _page == "tools"), () => ShowPageAsync("tools")));
         SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.History, "时间线", _page == "timeline"), () => ShowPageAsync("timeline")));
         var recycleSize = _recycleBytes > 0 ? _ui.Caption(Format.Size(_recycleBytes)) : null;
         SidebarBottom.Children.Add(Clickable(_ui.SidebarItem(Glyph.Recycle, "回收区", _page == "recycle", trailing: recycleSize), () => ShowPageAsync("recycle")));

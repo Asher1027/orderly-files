@@ -73,18 +73,27 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(sort, "排序与显示");
         sort.Click += (_, _) => sort.Flyout = SortMenu();
         sort.Flyout = SortMenu();
+        var dual = _dualPaneOpen ? _ui.Secondary("关闭双栏", Glyph.Grid) : _ui.Subtle("双栏", Glyph.Grid);
+        ToolTipService.SetToolTip(dual, "切换双栏文件视图（Ctrl+Shift+D），左右拖动即可移动");
+        dual.Click += async (_, _) => await ToggleDualPaneAsync();
+        _tools["dual"] = dual;
+        var saveSmart = _ui.Subtle("存为智能文件夹", Glyph.Star);
+        ToolTipService.SetToolTip(saveSmart, "将当前搜索条件保存为侧栏智能文件夹");
+        saveSmart.Click += async (_, _) => await SaveCurrentSearchAsSmartFolderAsync();
+        _tools["saveSmart"] = saveSmart;
         var organize = _ui.Primary("整理此文件夹", Glyph.Wand);
         ToolTipService.SetToolTip(organize, "预览并按类型或月份整理当前文件夹，可撤销");
         organize.Click += async (_, _) => await OpenOrganizeInPlaceAsync(_folder);
         _tools["organize"] = organize;
-        var row = Ui.Columns("auto,auto,auto,auto,auto,auto,*,auto,auto,auto", Space1,
+        var row = Ui.Columns("auto,auto,auto,auto,auto,auto,auto,*,auto,auto,auto,auto,auto", Space1,
             create,
             Tool("cut", "剪切", Glyph.Cut, () => ToClipboardAsync(cut: true), "剪切（Ctrl+X）"),
             Tool("copy", "复制", Glyph.Copy, () => ToClipboardAsync(cut: false), "复制（Ctrl+C）"),
             Tool("paste", "粘贴", Glyph.Paste, PasteAsync, "粘贴（Ctrl+V）"),
-            Tool("rename", "重命名", Glyph.Rename, () => BeginRenameAsync(), "重命名（F2）"),
+            Tool("rename", "重命名", Glyph.Rename, () => Selected().Count > 1 ? OpenBatchRenameDrawerAsync(SelectedPaths()) : BeginRenameAsync(), "重命名 / 多选批量重命名（F2）"),
             Tool("delete", "删除", Glyph.Delete, DeleteSelectionAsync, "移入回收区（Delete）；彻底删除用 Shift+Delete"),
-            new Border(), undo, sort, organize);
+            saveSmart,
+            new Border(), undo, sort, dual, organize);
         row.VerticalAlignment = VerticalAlignment.Center;
         ToolbarRow.Children.Clear();
         ToolbarRow.Children.Add(row);
@@ -98,7 +107,8 @@ public sealed partial class MainWindow
         var selected = FileList.SelectedItems.Count;
         _tools["new"].IsEnabled = _tools["paste"].IsEnabled = _tools["organize"].IsEnabled = _folder.Length > 0;
         _tools["cut"].IsEnabled = _tools["copy"].IsEnabled = _tools["delete"].IsEnabled = selected > 0;
-        _tools["rename"].IsEnabled = selected == 1;
+        _tools["rename"].IsEnabled = selected >= 1;
+        _tools["saveSmart"].Visibility = _current?.Query is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private MenuFlyout SortMenu()
@@ -187,6 +197,7 @@ public sealed partial class MainWindow
         Title = page switch
         {
             "automation" => "自动化",
+            "tools" => "工具与分析",
             "timeline" => "时间线",
             "recycle" => "回收区",
             "settings" => "设置",
@@ -195,6 +206,7 @@ public sealed partial class MainWindow
         UIElement content = page switch
         {
             "automation" => await AutomationPageAsync(),
+            "tools" => await ToolsPageAsync(),
             "timeline" => await TimelineAsync(),
             "settings" => await SettingsPageAsync(),
             _ => await RecycleAsync(),

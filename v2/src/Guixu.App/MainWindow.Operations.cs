@@ -555,6 +555,7 @@ public sealed partial class MainWindow
             });
             Separator();
             Add("重命名", Glyph.Rename, () => BeginRenameAsync(), "F2", selected.Count == 1);
+            Add("批量重命名…", Glyph.Edit, () => OpenBatchRenameDrawerAsync(paths), selected.Count > 1 ? "F2" : null, selected.Count >= 1);
             Add("删除", Glyph.Delete, DeleteSelectionAsync, "Delete");
             Add("彻底删除…", Glyph.Delete, PurgeSelectionAsync, "Shift+Delete");
         }

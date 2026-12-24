@@ -189,6 +189,7 @@ using (instance)
     var favorites = new Favorites(Path.Combine(dataDirectory, "favorites.json"));
     var registry = new Registry(Path.Combine(dataDirectory, "managed.json"));
     var tabSession = new TabSession(Path.Combine(dataDirectory, "tabs.json"));
+    var smartFolders = new SmartFolderStore(Path.Combine(dataDirectory, "smart-folders.json"));
     var pipeSuffix = Option("--pipe");
     var settle = double.TryParse(Option("--settle"), System.Globalization.CultureInfo.InvariantCulture, out var givenSettle) ? givenSettle : 4.0;
     AgentServer? server = null;
@@ -351,7 +352,13 @@ using (instance)
         },
         isBallVisible: () => ball is not null,
         onHotkeyChanged: spec => hotkeyHost?.UpdateHotkey(spec),
-        hotkeyState: () => hotkeyHost?.State ?? (true, false));
+        hotkeyState: () => hotkeyHost?.State ?? (true, false),
+        smartFolders: smartFolders,
+        onContextMenuChanged: enabled =>
+        {
+            if (isResidentDefault)
+                ShellContextMenu.Apply(enabled);
+        });
 
     automation.OnAutoOrganized = (record, origin) =>
     {
@@ -375,7 +382,9 @@ using (instance)
     {
         try
         {
-            if (server.Exclusive(() => operations.ExpireRecycled(DateTimeOffset.UtcNow, RecycleArea.DefaultKeep)) is { } record)
+            var keepDays = automation.SettingsStore.Load().RecycleKeepDays;
+            var keepSpan = keepDays is 7 or 30 or 90 ? TimeSpan.FromDays(keepDays) : RecycleArea.DefaultKeep;
+            if (server.Exclusive(() => operations.ExpireRecycled(DateTimeOffset.UtcNow, keepSpan)) is { } record)
                 Console.WriteLine(OpSummary.Describe(record));
         }
         catch (Exception exception) when (Errors.IsExpected(exception))

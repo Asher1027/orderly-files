@@ -83,7 +83,8 @@ public static class OpMethods
 
     public static bool IsMutation(string method) =>
         method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge
-            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or SuggestionMethods.Accept or BallMethods.Drop;
+            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or SuggestionMethods.Accept or BallMethods.Drop
+            or ToolMethods.BatchRenameApply or ToolMethods.ConfigImport;
 }
 
 /// <summary>标签：查看和修改文件和文件夹的标签。改动只由后台服务写入。</summary>
@@ -145,6 +146,27 @@ public static class BallMethods
     public const string Status = "ball.status";
     public const string Drop = "ball.drop";
     public const string Toggle = "ball.toggle";
+}
+
+/// <summary>智能文件夹（保存的搜索条件，侧栏视图）。</summary>
+public static class SmartMethods
+{
+    public const string List = "smart.list";
+    public const string Save = "smart.save";
+    public const string Delete = "smart.delete";
+}
+
+/// <summary>阶段 4 增强工具：批量重命名、重复文件检查、空间分析与清理、常见来源预设、整理周报、配置导出导入。</summary>
+public static class ToolMethods
+{
+    public const string BatchRenamePreview = "tools.batchRenamePreview";
+    public const string BatchRenameApply = "tools.batchRenameApply";
+    public const string Duplicates = "tools.duplicates";
+    public const string Space = "tools.space";
+    public const string Presets = "tools.presets";
+    public const string WeeklyReport = "tools.weeklyReport";
+    public const string ConfigExport = "tools.configExport";
+    public const string ConfigImport = "tools.configImport";
 }
 
 public sealed class TagRequest
@@ -294,6 +316,9 @@ public sealed class AutomationSettingsDto
     [JsonPropertyName("ballEnabled")] public bool BallEnabled { get; set; } = true;
     [JsonPropertyName("inboxFolder")] public string InboxFolder { get; set; } = "";
     [JsonPropertyName("searchHotkey")] public string SearchHotkey { get; set; } = "Alt+S";
+    [JsonPropertyName("recycleKeepDays")] public int RecycleKeepDays { get; set; } = 30;
+    [JsonPropertyName("contextMenuEnabled")] public bool ContextMenuEnabled { get; set; }
+    [JsonPropertyName("onboardingShown")] public bool OnboardingShown { get; set; }
     [JsonPropertyName("pausedUntilUtc")] public string? PausedUntilUtc { get; set; }
     [JsonPropertyName("dispatchRules")] public List<DispatchRuleDto> DispatchRules { get; set; } = [];
 }
@@ -367,6 +392,174 @@ public sealed class BallStatusReply
     [JsonPropertyName("inboxFolder")] public string InboxFolder { get; set; } = "";
     [JsonPropertyName("recentLibraries")] public List<LibraryDto> RecentLibraries { get; set; } = [];
     [JsonPropertyName("recentFiles")] public List<RecentOrganizedDto> RecentFiles { get; set; } = [];
+}
+
+public sealed class SmartFolderDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("query")] public string Query { get; set; } = "";
+    [JsonPropertyName("scopeFolder")] public string? ScopeFolder { get; set; }
+}
+
+public sealed class SmartFoldersReply
+{
+    [JsonPropertyName("items")] public List<SmartFolderDto> Items { get; set; } = [];
+}
+
+public sealed class BatchRenamePreviewRequest
+{
+    [JsonPropertyName("paths")] public List<string> Paths { get; set; } = [];
+    [JsonPropertyName("find")] public string Find { get; set; } = "";
+    [JsonPropertyName("replace")] public string Replace { get; set; } = "";
+    [JsonPropertyName("useRegex")] public bool UseRegex { get; set; }
+    [JsonPropertyName("ignoreCase")] public bool IgnoreCase { get; set; } = true;
+    [JsonPropertyName("numberEnabled")] public bool NumberEnabled { get; set; }
+    [JsonPropertyName("numberPrefix")] public string NumberPrefix { get; set; } = "";
+    [JsonPropertyName("numberSuffix")] public string NumberSuffix { get; set; } = "";
+    [JsonPropertyName("startNumber")] public int StartNumber { get; set; } = 1;
+    [JsonPropertyName("step")] public int Step { get; set; } = 1;
+    [JsonPropertyName("digits")] public int Digits { get; set; } = 2;
+    [JsonPropertyName("numberPosition")] public string NumberPosition { get; set; } = "suffix";
+    [JsonPropertyName("dateEnabled")] public bool DateEnabled { get; set; }
+    [JsonPropertyName("dateFormat")] public string DateFormat { get; set; } = "yyyyMMdd";
+    [JsonPropertyName("dateSource")] public string DateSource { get; set; } = "modified";
+    [JsonPropertyName("datePosition")] public string DatePosition { get; set; } = "prefix";
+    [JsonPropertyName("caseMode")] public string CaseMode { get; set; } = "none";
+    [JsonPropertyName("includeExtension")] public bool IncludeExtension { get; set; }
+}
+
+public sealed class BatchRenameRowDto
+{
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("oldName")] public string OldName { get; set; } = "";
+    [JsonPropertyName("newName")] public string NewName { get; set; } = "";
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("status")] public string Status { get; set; } = "";
+    [JsonPropertyName("note")] public string Note { get; set; } = "";
+    [JsonPropertyName("signature")] public long[] Signature { get; set; } = [];
+}
+
+public sealed class BatchRenamePreviewReply
+{
+    [JsonPropertyName("rows")] public List<BatchRenameRowDto> Rows { get; set; } = [];
+}
+
+public sealed class BatchRenameApplyRequest
+{
+    [JsonPropertyName("rows")] public List<BatchRenameRowDto> Rows { get; set; } = [];
+}
+
+public sealed class DuplicateScanRequest
+{
+    [JsonPropertyName("roots")] public List<string> Roots { get; set; } = [];
+    [JsonPropertyName("minSizeBytes")] public long MinSizeBytes { get; set; } = 1;
+}
+
+public sealed class DuplicateFileDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("folder")] public string Folder { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("modified")] public string Modified { get; set; } = "";
+    [JsonPropertyName("suggestedKeep")] public bool SuggestedKeep { get; set; }
+}
+
+public sealed class DuplicateGroupDto
+{
+    [JsonPropertyName("hash")] public string Hash { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("reclaimableBytes")] public long ReclaimableBytes { get; set; }
+    [JsonPropertyName("files")] public List<DuplicateFileDto> Files { get; set; } = [];
+}
+
+public sealed class DuplicateScanReply
+{
+    [JsonPropertyName("scannedFiles")] public int ScannedFiles { get; set; }
+    [JsonPropertyName("groupCount")] public int GroupCount { get; set; }
+    [JsonPropertyName("duplicateFileCount")] public int DuplicateFileCount { get; set; }
+    [JsonPropertyName("reclaimableBytes")] public long ReclaimableBytes { get; set; }
+    [JsonPropertyName("groups")] public List<DuplicateGroupDto> Groups { get; set; } = [];
+}
+
+public sealed class SpaceAnalyzeRequest
+{
+    [JsonPropertyName("folder")] public string Folder { get; set; } = "";
+    [JsonPropertyName("largeThresholdMB")] public int LargeThresholdMB { get; set; } = 50;
+}
+
+public sealed class SpaceBucketDto
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("bytes")] public long Bytes { get; set; }
+    [JsonPropertyName("fileCount")] public int FileCount { get; set; }
+    [JsonPropertyName("ratio")] public double Ratio { get; set; }
+}
+
+public sealed class CleanupCandidateDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("folder")] public string Folder { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("modified")] public string Modified { get; set; } = "";
+    [JsonPropertyName("category")] public string Category { get; set; } = "";
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+}
+
+public sealed class SpaceAnalyzeReply
+{
+    [JsonPropertyName("root")] public string Root { get; set; } = "";
+    [JsonPropertyName("totalBytes")] public long TotalBytes { get; set; }
+    [JsonPropertyName("fileCount")] public int FileCount { get; set; }
+    [JsonPropertyName("folderCount")] public int FolderCount { get; set; }
+    [JsonPropertyName("topFolders")] public List<SpaceBucketDto> TopFolders { get; set; } = [];
+    [JsonPropertyName("categories")] public List<SpaceBucketDto> Categories { get; set; } = [];
+    [JsonPropertyName("largeFiles")] public List<CleanupCandidateDto> LargeFiles { get; set; } = [];
+    [JsonPropertyName("staleDownloads")] public List<CleanupCandidateDto> StaleDownloads { get; set; } = [];
+    [JsonPropertyName("oldInstallers")] public List<CleanupCandidateDto> OldInstallers { get; set; } = [];
+}
+
+public sealed class SourcePresetDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("detectedPath")] public string? DetectedPath { get; set; }
+}
+
+public sealed class SourcePresetsReply
+{
+    [JsonPropertyName("presets")] public List<SourcePresetDto> Presets { get; set; } = [];
+}
+
+public sealed class WeeklyStatDto
+{
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("count")] public int Count { get; set; }
+}
+
+public sealed class WeeklyReportReply
+{
+    [JsonPropertyName("periodLabel")] public string PeriodLabel { get; set; } = "";
+    [JsonPropertyName("totalTasks")] public int TotalTasks { get; set; }
+    [JsonPropertyName("organizedFiles")] public int OrganizedFiles { get; set; }
+    [JsonPropertyName("undoneTasks")] public int UndoneTasks { get; set; }
+    [JsonPropertyName("pendingSuggestions")] public int PendingSuggestions { get; set; }
+    [JsonPropertyName("byOrigin")] public List<WeeklyStatDto> ByOrigin { get; set; } = [];
+    [JsonPropertyName("topDestinations")] public List<WeeklyStatDto> TopDestinations { get; set; } = [];
+}
+
+public sealed class ConfigTransferReply
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("profiles")] public int Profiles { get; set; }
+    [JsonPropertyName("dispatchRules")] public int DispatchRules { get; set; }
+    [JsonPropertyName("watches")] public int Watches { get; set; }
+    [JsonPropertyName("favorites")] public int Favorites { get; set; }
+    [JsonPropertyName("smartFolders")] public int SmartFolders { get; set; }
 }
 
 public sealed class PauseRequest
@@ -663,6 +856,19 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(BallDropReply))]
 [JsonSerializable(typeof(RecentOrganizedDto))]
 [JsonSerializable(typeof(BallStatusReply))]
+[JsonSerializable(typeof(SmartFolderDto))]
+[JsonSerializable(typeof(SmartFoldersReply))]
+[JsonSerializable(typeof(BatchRenamePreviewRequest))]
+[JsonSerializable(typeof(BatchRenameRowDto))]
+[JsonSerializable(typeof(BatchRenamePreviewReply))]
+[JsonSerializable(typeof(BatchRenameApplyRequest))]
+[JsonSerializable(typeof(DuplicateScanRequest))]
+[JsonSerializable(typeof(DuplicateScanReply))]
+[JsonSerializable(typeof(SpaceAnalyzeRequest))]
+[JsonSerializable(typeof(SpaceAnalyzeReply))]
+[JsonSerializable(typeof(SourcePresetsReply))]
+[JsonSerializable(typeof(WeeklyReportReply))]
+[JsonSerializable(typeof(ConfigTransferReply))]
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 public sealed partial class IpcJson : JsonSerializerContext
 {

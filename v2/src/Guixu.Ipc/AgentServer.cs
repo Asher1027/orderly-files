@@ -26,6 +26,8 @@ public sealed class AgentServer
     private readonly Func<bool>? isBallVisible;
     private readonly Action<string>? onHotkeyChanged;
     private readonly Func<(bool Registered, bool Conflict)>? hotkeyState;
+    private readonly SmartFolderStore? smartFolders;
+    private readonly Action<bool>? onContextMenuChanged;
 
     private readonly CancellationTokenSource _stop = new();
     // 改动磁盘的请求一次只执行一个：多个界面窗口同时操作同一批文件时不会互相踩到。
@@ -37,7 +39,8 @@ public sealed class AgentServer
         Favorites? favorites = null, FileTags? tags = null, Registry? registry = null, TabSession? tabs = null,
         AutomationEngine? automation = null, Action<bool>? onAutoStartChanged = null, string? dataDirectory = null,
         Action<bool>? onBallSettingChanged = null, Func<bool>? isBallVisible = null,
-        Action<string>? onHotkeyChanged = null, Func<(bool Registered, bool Conflict)>? hotkeyState = null)
+        Action<string>? onHotkeyChanged = null, Func<(bool Registered, bool Conflict)>? hotkeyState = null,
+        SmartFolderStore? smartFolders = null, Action<bool>? onContextMenuChanged = null)
     {
         this.organizer = organizer;
         PipeName = pipeName;
@@ -56,6 +59,8 @@ public sealed class AgentServer
         this.isBallVisible = isBallVisible;
         this.onHotkeyChanged = onHotkeyChanged;
         this.hotkeyState = hotkeyState;
+        this.smartFolders = smartFolders;
+        this.onContextMenuChanged = onContextMenuChanged;
 
         if (operations is not null && index is not null)
             operations.OnTaskFinished += index.SyncTask;
@@ -159,6 +164,8 @@ public sealed class AgentServer
                 _ when request.Method.StartsWith("suggestions.", StringComparison.Ordinal) => HandleSuggestions(request),
                 _ when request.Method.StartsWith("session.", StringComparison.Ordinal) => HandleSession(request),
                 _ when request.Method.StartsWith("ball.", StringComparison.Ordinal) => HandleBall(request),
+                _ when request.Method.StartsWith("smart.", StringComparison.Ordinal) => HandleSmart(request),
+                _ when request.Method.StartsWith("tools.", StringComparison.Ordinal) => HandleTools(request),
                 _ => request.Fail($"未知请求：{request.Method}"),
             };
         }
@@ -544,6 +551,9 @@ public sealed class AgentServer
                     BallEnabled = dto.BallEnabled,
                     InboxFolder = string.IsNullOrWhiteSpace(dto.InboxFolder) ? null : dto.InboxFolder.Trim(),
                     SearchHotkey = string.IsNullOrWhiteSpace(dto.SearchHotkey) ? HotkeyParser.DefaultHotkey : dto.SearchHotkey.Trim(),
+                    RecycleKeepDays = dto.RecycleKeepDays is 7 or 30 or 90 ? dto.RecycleKeepDays : 30,
+                    ContextMenuEnabled = dto.ContextMenuEnabled,
+                    OnboardingShown = dto.OnboardingShown,
                     IndexInitialized = current.IndexInitialized,
                     RecentLibraryIds = current.RecentLibraryIds,
                     BallPlacements = current.BallPlacements,
@@ -560,6 +570,7 @@ public sealed class AgentServer
                 automation.SettingsStore.Save(updated);
                 onAutoStartChanged?.Invoke(updated.AutoStart);
                 onBallSettingChanged?.Invoke(updated.BallEnabled);
+                onContextMenuChanged?.Invoke(updated.ContextMenuEnabled);
                 if (!string.Equals(current.SearchHotkey, updated.SearchHotkey, StringComparison.OrdinalIgnoreCase))
                     onHotkeyChanged?.Invoke(updated.SearchHotkey);
                 automation.Reload();
@@ -665,6 +676,9 @@ public sealed class AgentServer
                     BallEnabled = settings.BallEnabled,
                     InboxFolder = settings.ResolvedInboxFolder(),
                     SearchHotkey = settings.SearchHotkey,
+                    RecycleKeepDays = settings.RecycleKeepDays is 7 or 30 or 90 ? settings.RecycleKeepDays : 30,
+                    ContextMenuEnabled = settings.ContextMenuEnabled,
+                    OnboardingShown = settings.OnboardingShown,
                     PausedUntilUtc = settings.PausedUntilUtc,
                     DispatchRules = [.. rules.Select(r => new DispatchRuleDto
                     {
@@ -853,6 +867,174 @@ public sealed class AgentServer
                     Path = r.Path, Name = r.Name, FolderName = r.FolderName, TaskId = r.TaskId, Time = r.Time,
                 })],
             }, IpcJson.Default.BallStatusReply));
+        }
+    }
+
+    private IpcMessage HandleSmart(IpcMessage request)
+    {
+        if (smartFolders is null)
+            return request.Fail("后台服务没有启用智能文件夹。");
+        List<SmartFolder> list;
+        switch (request.Method)
+        {
+            case SmartMethods.List:
+                list = smartFolders.List();
+                break;
+            case SmartMethods.Save:
+                var dto = request.Payload?.Deserialize(IpcJson.Default.SmartFolderDto) ?? new SmartFolderDto();
+                list = smartFolders.Save(new SmartFolder
+                {
+                    Id = dto.Id, Name = dto.Name, Query = dto.Query, ScopeFolder = dto.ScopeFolder,
+                });
+                break;
+            case SmartMethods.Delete:
+                var id = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path ?? "";
+                list = smartFolders.Delete(id);
+                break;
+            default:
+                return request.Fail($"未知请求：{request.Method}");
+        }
+        return request.Reply(IpcJson.Element(new SmartFoldersReply
+        {
+            Items = [.. list.Select(s => new SmartFolderDto { Id = s.Id, Name = s.Name, Query = s.Query, ScopeFolder = s.ScopeFolder })],
+        }, IpcJson.Default.SmartFoldersReply));
+    }
+
+    private IpcMessage HandleTools(IpcMessage request)
+    {
+        switch (request.Method)
+        {
+            case ToolMethods.BatchRenamePreview:
+            {
+                var req = request.Payload?.Deserialize(IpcJson.Default.BatchRenamePreviewRequest) ?? new BatchRenamePreviewRequest();
+                var opts = new BatchRenameOptions
+                {
+                    Find = req.Find, Replace = req.Replace, UseRegex = req.UseRegex, IgnoreCase = req.IgnoreCase,
+                    NumberEnabled = req.NumberEnabled, NumberPrefix = req.NumberPrefix, NumberSuffix = req.NumberSuffix,
+                    StartNumber = req.StartNumber, Step = req.Step, Digits = req.Digits, NumberPosition = req.NumberPosition,
+                    DateEnabled = req.DateEnabled, DateFormat = req.DateFormat, DateSource = req.DateSource, DatePosition = req.DatePosition,
+                    CaseMode = req.CaseMode, IncludeExtension = req.IncludeExtension,
+                };
+                var rows = BatchRenamePlanner.Preview(req.Paths, opts);
+                return request.Reply(IpcJson.Element(new BatchRenamePreviewReply
+                {
+                    Rows = [.. rows.Select(r => new BatchRenameRowDto
+                    {
+                        Source = r.Source, OldName = r.OldName, NewName = r.NewName, Target = r.Target,
+                        Status = r.Status, Note = r.Note, Signature = r.Signature,
+                    })],
+                }, IpcJson.Default.BatchRenamePreviewReply));
+            }
+            case ToolMethods.BatchRenameApply:
+            {
+                if (operations is null)
+                    return request.Fail("后台服务没有启用文件操作引擎。");
+                var req = request.Payload?.Deserialize(IpcJson.Default.BatchRenameApplyRequest) ?? new BatchRenameApplyRequest();
+                var rows = req.Rows.Select(r => new BatchRenameRow(r.Source, r.OldName, r.NewName, r.Target, r.Status, r.Note, r.Signature)).ToList();
+                var record = Exclusive(() => operations.BatchRename(rows));
+                return request.Reply(IpcJson.Element(ReplyFor(operations, record), IpcJson.Default.OpReply));
+            }
+            case ToolMethods.Duplicates:
+            {
+                var req = request.Payload?.Deserialize(IpcJson.Default.DuplicateScanRequest) ?? new DuplicateScanRequest();
+                var result = DuplicateScanner.Scan(req.Roots, Math.Max(1, req.MinSizeBytes));
+                return request.Reply(IpcJson.Element(new DuplicateScanReply
+                {
+                    ScannedFiles = result.ScannedFiles,
+                    GroupCount = result.GroupCount,
+                    DuplicateFileCount = result.DuplicateFileCount,
+                    ReclaimableBytes = result.ReclaimableBytes,
+                    Groups = [.. result.Groups.Select(g => new DuplicateGroupDto
+                    {
+                        Hash = g.Hash, Size = g.Size, ReclaimableBytes = g.ReclaimableBytes,
+                        Files = [.. g.Files.Select(f => new DuplicateFileDto
+                        {
+                            Path = f.Path, Name = f.Name, Folder = f.Folder, Size = f.Size,
+                            Modified = f.Modified.ToString("yyyy-MM-dd HH:mm"), SuggestedKeep = f.SuggestedKeep,
+                        })],
+                    })],
+                }, IpcJson.Default.DuplicateScanReply));
+            }
+            case ToolMethods.Space:
+            {
+                var req = request.Payload?.Deserialize(IpcJson.Default.SpaceAnalyzeRequest) ?? new SpaceAnalyzeRequest();
+                var dl = automation?.SettingsStore.Load().ResolvedDownloadFolder();
+                var threshold = Math.Max(1, req.LargeThresholdMB) * 1024L * 1024L;
+                var result = SpaceAnalyzer.Analyze(req.Folder, dl, threshold);
+                static CleanupCandidateDto MapCand(CleanupCandidate c) => new()
+                {
+                    Path = c.Path, Name = c.Name, Folder = c.Folder, Size = c.Size,
+                    Modified = c.Modified.ToString("yyyy-MM-dd"), Category = c.Category, Reason = c.Reason,
+                };
+                return request.Reply(IpcJson.Element(new SpaceAnalyzeReply
+                {
+                    Root = result.Root, TotalBytes = result.TotalBytes, FileCount = result.FileCount, FolderCount = result.FolderCount,
+                    TopFolders = [.. result.TopFolders.Select(b => new SpaceBucketDto { Name = b.Name, Path = b.Path, Bytes = b.Bytes, FileCount = b.FileCount, Ratio = b.Ratio })],
+                    Categories = [.. result.Categories.Select(b => new SpaceBucketDto { Name = b.Name, Path = b.Path, Bytes = b.Bytes, FileCount = b.FileCount, Ratio = b.Ratio })],
+                    LargeFiles = [.. result.LargeFiles.Select(MapCand)],
+                    StaleDownloads = [.. result.StaleDownloads.Select(MapCand)],
+                    OldInstallers = [.. result.OldInstallers.Select(MapCand)],
+                }, IpcJson.Default.SpaceAnalyzeReply));
+            }
+            case ToolMethods.Presets:
+            {
+                var list = SourcePresets.Detect(automation?.SettingsStore.Load());
+                return request.Reply(IpcJson.Element(new SourcePresetsReply
+                {
+                    Presets = [.. list.Select(p => new SourcePresetDto { Id = p.Id, Name = p.Name, Description = p.Description, DetectedPath = p.DetectedPath })],
+                }, IpcJson.Default.SourcePresetsReply));
+            }
+            case ToolMethods.WeeklyReport:
+            {
+                if (operations is null || automation is null)
+                    return request.Fail("后台服务没有启用操作或自动化模块。");
+                var report = WeeklyReportBuilder.Build(operations, automation.Suggestions);
+                return request.Reply(IpcJson.Element(new WeeklyReportReply
+                {
+                    PeriodLabel = report.PeriodLabel, TotalTasks = report.TotalTasks, OrganizedFiles = report.OrganizedFiles,
+                    UndoneTasks = report.UndoneTasks, PendingSuggestions = report.PendingSuggestions,
+                    ByOrigin = [.. report.ByOrigin.Select(s => new WeeklyStatDto { Label = s.Label, Count = s.Count })],
+                    TopDestinations = [.. report.TopDestinations.Select(s => new WeeklyStatDto { Label = s.Label, Count = s.Count })],
+                }, IpcJson.Default.WeeklyReportReply));
+            }
+            case ToolMethods.ConfigExport:
+            {
+                if (registry is null || automation is null || favorites is null || smartFolders is null)
+                    return request.Fail("后台服务模块未完整初始化。");
+                var outPath = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path;
+                if (string.IsNullOrWhiteSpace(outPath))
+                    throw new GuixuException("请给出要导出的配置文件路径。");
+                ConfigPortability.ExportToFile(outPath.Trim(), registry, automation, favorites, smartFolders);
+                return request.Reply(IpcJson.Element(new ConfigTransferReply
+                {
+                    Path = Path.GetFullPath(outPath.Trim()),
+                    Profiles = registry.Profiles.Count,
+                    DispatchRules = automation.SettingsStore.Load().DispatchRules.Count,
+                    Watches = automation.WatchStore.LoadWatches().Count,
+                    Favorites = favorites.List().Count,
+                    SmartFolders = smartFolders.List().Count,
+                }, IpcJson.Default.ConfigTransferReply));
+            }
+            case ToolMethods.ConfigImport:
+            {
+                if (registry is null || automation is null || favorites is null || smartFolders is null)
+                    return request.Fail("后台服务模块未完整初始化。");
+                var inPath = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path;
+                if (string.IsNullOrWhiteSpace(inPath))
+                    throw new GuixuException("请给出要导入的配置文件路径。");
+                var summary = ConfigPortability.ImportFromFile(inPath.Trim(), registry, automation, favorites, smartFolders);
+                return request.Reply(IpcJson.Element(new ConfigTransferReply
+                {
+                    Path = Path.GetFullPath(inPath.Trim()),
+                    Profiles = summary.Profiles,
+                    DispatchRules = summary.DispatchRules,
+                    Watches = summary.Watches,
+                    Favorites = summary.Favorites,
+                    SmartFolders = summary.SmartFolders,
+                }, IpcJson.Default.ConfigTransferReply));
+            }
+            default:
+                return request.Fail($"未知请求：{request.Method}");
         }
     }
 
