@@ -243,4 +243,102 @@ public sealed class AutomationTests : IDisposable
         var status = Call(AutomationMethods.Status, null, IpcJson.Default.AutomationStatusReply);
         Assert.Contains(status.Settings.DispatchRules, r => r.TargetLibraryId == lib.Id && r.Action == "auto");
     }
+
+    [Fact]
+    public void Multi_watched_folders_auto_dispatch_to_multiple_target_folders_with_flat_and_undo()
+    {
+        var data = _temp.Dir("data");
+        var recycle = _temp.Dir("recycle");
+        var monA = _temp.Dir("监控_桌面");
+        var monB = _temp.Dir("监控_微信");
+        var targetCatchAll = _temp.Dir("目标_其他");
+        var targetPics = _temp.Dir("目标_图片");
+        var targetBills = _temp.Dir("目标_票据");
+
+        var oldFile = Put(monA, "历史旧图.png", "old");
+        var now = new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
+
+        var registry = new Registry(Path.Combine(data, "managed.json"));
+        // 故意先把兜底“*”放在前面，验证具体条件目标文件夹依然优先命中。
+        var catchAll = registry.Save(new Profile
+        {
+            Id = "t-other", Name = "其他归档", Path = targetCatchAll, Standard = Standards.FileType,
+            Rules = ManagedRules.Preset(Standards.FileType), Fallback = "其他", Accept = "*", Flat = true,
+        });
+        var pics = registry.Save(new Profile
+        {
+            Id = "t-pics", Name = "图片收藏", Path = targetPics, Standard = Standards.FileType,
+            Rules = ManagedRules.Preset(Standards.FileType), Fallback = "其他", Accept = "类型=图片", Flat = true,
+        });
+        var bills = registry.Save(new Profile
+        {
+            Id = "t-bills", Name = "票据合同", Path = targetBills, Standard = Standards.Keyword,
+            Rules = [new Rule { Name = "发票", Match = "发票,收据" }], Fallback = "其他", Accept = "关键词=发票,收据", Flat = false,
+        });
+
+        // Flat=true 的目标文件夹不应被预建空子目录。
+        Assert.Empty(Directory.GetDirectories(targetPics));
+        Assert.Empty(Directory.GetDirectories(targetCatchAll));
+
+        var ops = new OperationEngine(data, recycleLocator: _ => recycle);
+        using var auto = new AutomationEngine(data, ops, registry, settleSeconds: 2.0, clock: () => now);
+        var server = new AgentServer(new Organizer(_temp.At("history")), "unused", "2.0.0-test", 0,
+            operations: ops, registry: registry, automation: auto, dataDirectory: data);
+        long id = 0;
+
+        T Call<T>(string method, JsonElement? payload, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info)
+        {
+            var reply = server.Handle(IpcMessage.Request(++id, method, payload));
+            Assert.Null(reply.Error);
+            return reply.Payload!.Value.Deserialize(info)!;
+        }
+
+        // 添加两个监控文件夹：默认 @dispatch + auto + NewOnly=true
+        var st1 = Call(AutomationMethods.SaveWatch, IpcJson.Element(new WatchDto { Source = monA, NewOnly = true }, IpcJson.Default.WatchDto), IpcJson.Default.AutomationStatusReply);
+        var st2 = Call(AutomationMethods.SaveWatch, IpcJson.Element(new WatchDto { Source = monB, NewOnly = true }, IpcJson.Default.WatchDto), IpcJson.Default.AutomationStatusReply);
+        Assert.Equal(2, st2.Watches.Count);
+        Assert.All(st2.Watches, w =>
+        {
+            Assert.Equal(DispatchRule.AutoDispatchTarget, w.ProfileId);
+            Assert.Equal("auto", w.Mode);
+        });
+        var watchAId = st1.Watches.Single(w => Paths.Same(w.Source, monA)).Id;
+
+        // 两个监控目录分别落入新文件
+        var newImg = Put(monA, "截图_01.png", "img");
+        var newInv = Put(monB, "差旅发票.pdf", "inv");
+        var newMisc = Put(monB, "备注.txt", "txt");
+
+        auto.Tick();
+        now = now.AddSeconds(3);
+        auto.Tick();
+
+        // 新文件自动归入各自目标文件夹；旧文件按 NewOnly=true 留在原处。
+        Assert.True(File.Exists(oldFile));
+        var movedImg = Path.Combine(targetPics, "截图_01.png");
+        var movedInv = Path.Combine(targetBills, "发票", "差旅发票.pdf");
+        var movedMisc = Path.Combine(targetCatchAll, "备注.txt");
+        Assert.True(File.Exists(movedImg));
+        Assert.True(File.Exists(movedInv));
+        Assert.True(File.Exists(movedMisc));
+        Assert.False(File.Exists(newImg));
+        Assert.False(File.Exists(newInv));
+        Assert.False(File.Exists(newMisc));
+
+        // 撤销刚移走的图片后回到 monA 且不会被再次移走
+        var latestPicTask = ops.History().First(t => t.Items.Any(i => Paths.Same(i.Target, movedImg)));
+        ops.Undo(latestPicTask);
+        Assert.True(File.Exists(newImg));
+        now = now.AddSeconds(5);
+        auto.Tick();
+        now = now.AddSeconds(5);
+        auto.Tick();
+        Assert.True(File.Exists(newImg));
+
+        // 一键整理现有文件：把 monA 中原本保留的“历史旧图.png”和撤销回来的图片立即整理进图片收藏
+        var orgReply = Call(AutomationMethods.OrganizeWatch, IpcJson.Element(new PathRequest { Path = watchAId }, IpcJson.Default.PathRequest), IpcJson.Default.OpReply);
+        Assert.True(orgReply.Undoable);
+        Assert.True(File.Exists(Path.Combine(targetPics, "历史旧图.png")));
+        Assert.False(File.Exists(oldFile));
+    }
 }

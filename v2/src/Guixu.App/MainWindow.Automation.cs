@@ -15,11 +15,73 @@ namespace Guixu.App;
 public sealed partial class MainWindow
 {
     private AutomationStatusReply? _autoStatus;
-    private string _autoTab = "suggestions";
+    private string _autoTab = "overview";
     private string? _suggestionOriginFilter;
     private string _simFolder = "";
     private string? _simProfileId;
     private List<SimulationRowDto>? _simRows;
+
+    private async Task<string?> PickFolderAsync()
+    {
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FolderPicker
+            {
+                SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.Desktop,
+            };
+            picker.FileTypeFilter.Add("*");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            var folder = await picker.PickSingleFolderAsync();
+            return folder?.Path;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private UIElement FolderPathRow(TextBox box, Action<string>? onPicked = null, string buttonText = "选择文件夹…")
+    {
+        var pickBtn = _ui.Secondary(buttonText, Glyph.Folder);
+        pickBtn.VerticalAlignment = VerticalAlignment.Bottom;
+        pickBtn.Click += async (_, _) =>
+        {
+            var picked = await PickFolderAsync();
+            if (!string.IsNullOrWhiteSpace(picked))
+            {
+                box.Text = picked;
+                onPicked?.Invoke(picked);
+            }
+        };
+        return Ui.Columns("*,auto", Space2, box, pickBtn);
+    }
+
+    private async Task OrganizeWatchNowAsync(string watchId, string label)
+    {
+        ShowToast($"正在整理“{label}”里的现有文件…", busy: true);
+        var (reply, error) = await _agent.CallAsync(AutomationMethods.OrganizeWatch,
+            IpcJson.Element(new PathRequest { Path = watchId }, IpcJson.Default.PathRequest),
+            IpcJson.Default.OpReply);
+        if (reply is null)
+        {
+            ShowToast(error ?? $"整理“{label}”没有完成。", warning: true);
+            return;
+        }
+        ShowToast(reply.Message, reply.Undoable ? reply.TaskId : null, warning: reply.Status is not ("completed" or "skipped"));
+        await RefreshAsync();
+        await LoadAutomationStatusAsync();
+        await LoadTagSummaryAsync();
+        if (_page == "automation")
+            await ShowPageAsync("automation");
+    }
+
+    private static string FormatAcceptSummary(string? accept)
+    {
+        var raw = accept?.Trim();
+        if (string.IsNullOrEmpty(raw))
+            return "未设条件";
+        return raw is "*" or "全部" ? "全部剩余文件（兜底）" : raw;
+    }
 
     private async Task LoadAutomationStatusAsync()
     {
@@ -86,9 +148,10 @@ public sealed partial class MainWindow
         var nav = Ui.H(Space2);
         foreach (var (key, label) in new[]
         {
+            ("overview", "自动归档"),
             ("suggestions", pending > 0 ? $"建议中心 ({pending})" : "建议中心"),
-            ("dispatch", "下载与分流规则"),
-            ("libraries", $"托管库与规则 ({_libraries.Count})"),
+            ("dispatch", "高级分流规则"),
+            ("libraries", $"规则详情 ({_libraries.Count})"),
             ("simulate", "规则试运行"),
         })
         {
@@ -128,17 +191,356 @@ public sealed partial class MainWindow
 
         UIElement subBody = _autoTab switch
         {
+            "suggestions" => await BuildSuggestionsTabAsync(),
             "dispatch" => await BuildDispatchTabAsync(),
             "libraries" => BuildLibrariesTab(),
             "simulate" => BuildSimulateTab(),
-            _ => await BuildSuggestionsTabAsync(),
+            _ => await BuildOverviewTabAsync(),
         };
 
         var body = Ui.V(Space4, nav, subBody);
         var desc = _autoStatus?.Paused == true
-            ? "自动整理已暂停；手动整理和建议中心仍可使用。"
-            : "归序按你设定的确定性规则归位文件；拿不准的先放进建议中心，所有整理都可按 Ctrl+Z 撤销。";
+            ? "自动归档已暂停；手动整理和建议中心仍可使用。"
+            : "提前设好目标文件夹并添加监控文件夹，监控目录出现新文件时自动归入对应目标文件夹，随时可按 Ctrl+Z 撤销。";
         return PageLayout("自动化", desc, body, [.. rightActions]);
+    }
+
+    // ── 0. 自动归档总览（两步：目标文件夹 + 监控文件夹） ────────
+
+    private async Task<UIElement> BuildOverviewTabAsync()
+    {
+        var p = _ui.P;
+        var settings = _autoStatus?.Settings ?? new AutomationSettingsDto();
+        var watches = _autoStatus?.Watches ?? [];
+        var autoTargetCount = _libraries.Count(l => !string.IsNullOrWhiteSpace(l.Accept));
+        var resolvedDl = settings.DownloadFolder;
+        var watchesCoverDownload = !string.IsNullOrWhiteSpace(resolvedDl) && watches.Any(w => Same(w.Source, resolvedDl));
+        var activeWatchCount = watches.Count(w => w.Enabled) + (settings.DownloadWatchEnabled && !watchesCoverDownload ? 1 : 0);
+
+        var panel = Ui.V(Space4);
+
+        // 顶部状态指引卡
+        var summaryTitle = _libraries.Count == 0
+            ? "两步开启自动归档：先设好目标文件夹，再选监控文件夹"
+            : activeWatchCount == 0
+                ? $"已设好 {_libraries.Count} 个目标文件夹，去第二步添加监控文件夹即可自动归位"
+                : $"自动归档运行中：正监控 {activeWatchCount} 个文件夹 → 自动分流到 {_libraries.Count} 个目标文件夹";
+        var summarySub = _libraries.Count == 0
+            ? "监控文件夹只要出现新文件（稳定 4 秒且未被占用），就会自动移入对应的目标文件夹，不需要手动整理。"
+            : "发现新文件自动按目标文件夹的接收条件移入对应目录；未命中的文件留在原处，每次移动均可按 Ctrl+Z 撤销。";
+        var simQuick = _ui.Secondary("试运行预览", Glyph.Search);
+        simQuick.Click += async (_, _) => { _autoTab = "simulate"; await ShowPageAsync("automation"); };
+        var hero = _ui.Card(Ui.Columns("auto,*,auto", Space3,
+            _ui.Icon(activeWatchCount > 0 ? Glyph.Accept : Glyph.Automation, 20, activeWatchCount > 0 ? p.Success : p.Accent),
+            Ui.V(2, _ui.Text(summaryTitle, bold: true), _ui.Caption(summarySub)),
+            simQuick), Space3);
+        hero.Background = Ui.Brush(p.AccentSubtle);
+        hero.BorderBrush = Ui.Brush(Ui.Tint(p.Accent, 0x55));
+        panel.Children.Add(hero);
+
+        // ── 第一步：目标文件夹 ───────────────────────────────
+        var step1List = Ui.V(Space2);
+        var addTargetBtn = _ui.Primary("添加目标文件夹", Glyph.Add);
+        addTargetBtn.Click += async (_, _) => await EditTargetFolderDialogAsync(null);
+        step1List.Children.Add(Ui.Columns("*,auto", Space2,
+            Ui.V(2,
+                _ui.Subtitle("第一步 · 目标文件夹（文件自动去哪里）"),
+                _ui.Caption("提前选好几个存放文件夹，并设置每个文件夹自动接收哪类文件；可勾选“直接放入”，不额外建子目录。")),
+            addTargetBtn));
+
+        if (_libraries.Count == 0)
+        {
+            var firstBtn = _ui.Primary("选择第一个目标文件夹", Glyph.Folder);
+            firstBtn.Click += async (_, _) => await EditTargetFolderDialogAsync(null);
+            step1List.Children.Add(_ui.Card(Ui.V(Space2,
+                _ui.Text("还没有设定目标文件夹", bold: true),
+                _ui.Caption("例如：新建“图片”“工作文档”“安装包”或“发票合同”几个目标文件夹，设置它们各自自动收哪类文件。"),
+                firstBtn), Space4));
+        }
+        else
+        {
+            foreach (var lib in _libraries)
+            {
+                var target = lib;
+                var hasAccept = !string.IsNullOrWhiteSpace(target.Accept);
+                var acceptChip = _ui.Chip(hasAccept ? $"自动接收：{FormatAcceptSummary(target.Accept)}" : "未设自动接收（点编辑设置）",
+                    hasAccept ? p.Success : p.Warning);
+                var modeChip = _ui.Chip(target.Flat ? "直接放入" : "内部分子目录");
+
+                var openBtn = _ui.Subtle("打开", Glyph.Open);
+                openBtn.Click += async (_, _) =>
+                {
+                    if (Directory.Exists(target.Path))
+                        await NavigateAsync(new Location(target.Path, null));
+                    else
+                        ShowToast("该文件夹当前不存在。", warning: true);
+                };
+                var editBtn = _ui.Secondary("编辑", Glyph.Edit);
+                editBtn.Click += async (_, _) => await EditTargetFolderDialogAsync(target);
+                var removeBtn = _ui.Subtle("移除", Glyph.Delete);
+                removeBtn.Click += async (_, _) =>
+                {
+                    if (!await ConfirmAsync($"移除目标文件夹“{target.Name}”？", "只取消自动归档目标配置，磁盘上的文件夹和文件完好保留。", "移除"))
+                        return;
+                    await _agent.CallAsync(OrganizeMethods.DeleteLibrary,
+                        IpcJson.Element(new PathRequest { Path = target.Id }, IpcJson.Default.PathRequest),
+                        IpcJson.Default.LibrariesReply);
+                    await LoadLibrariesAsync();
+                    await ShowPageAsync("automation");
+                };
+
+                var left = Ui.Columns("auto,*", Space3,
+                    _ui.Icon(Glyph.Folder, 20, p.Accent),
+                    Ui.V(Space1,
+                        Ui.H(Space2, _ui.Text(target.Name, FontSubtitle, bold: true), acceptChip, modeChip),
+                        _ui.Caption(target.Path)));
+                step1List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, left, Ui.H(Space1, openBtn, editBtn, removeBtn)), Space3));
+            }
+        }
+        panel.Children.Add(step1List);
+
+        // ── 第二步：监控文件夹 ───────────────────────────────
+        var step2List = Ui.V(Space2);
+        var addMonitorBtn = _ui.Primary("添加监控文件夹", Glyph.Add);
+        addMonitorBtn.Click += async (_, _) => await AddWatchDialogAsync();
+        step2List.Children.Add(Ui.Columns("*,auto", Space2,
+            Ui.V(2,
+                _ui.Subtitle("第二步 · 监控文件夹（有新文件就自动移走）"),
+                _ui.Caption("把任意文件夹设为监控后，只要里面出现新文件，归序会在文件写入稳定后自动送进对应的目标文件夹。")),
+            addMonitorBtn));
+
+        // 常用来源快捷加入条
+        var (presetsReply, _) = await _agent.CallAsync(ToolMethods.Presets, null, IpcJson.Default.SourcePresetsReply);
+        if (presetsReply is { Presets.Count: > 0 })
+        {
+            var quickRow = Ui.H(Space2, _ui.Caption("快捷监控常用目录："));
+            var addedAny = false;
+            foreach (var preset in presetsReply.Presets)
+            {
+                if (string.IsNullOrWhiteSpace(preset.DetectedPath))
+                    continue;
+                var detected = preset.DetectedPath;
+                var alreadyMonitored = watches.Any(w => Same(w.Source, detected))
+                    || (settings.DownloadWatchEnabled && !string.IsNullOrWhiteSpace(resolvedDl) && Same(resolvedDl, detected));
+                if (alreadyMonitored)
+                    continue;
+                var quickBtn = _ui.Secondary($"+ 监控{preset.Name}", Glyph.Add);
+                quickBtn.Click += async (_, _) => await AddWatchDialogAsync(prefillSource: detected);
+                quickRow.Children.Add(quickBtn);
+                addedAny = true;
+            }
+            if (addedAny)
+                step2List.Children.Add(quickRow);
+        }
+
+        var shownAnyWatch = false;
+        // 兼容展示“下载文件夹监测”（若开启且未在独立监控列表中重复）
+        if (settings.DownloadWatchEnabled && !watchesCoverDownload && !string.IsNullOrWhiteSpace(resolvedDl))
+        {
+            shownAnyWatch = true;
+            var isAuto = settings.DownloadMode == "auto";
+            var statusChip = _ui.Chip(isAuto ? "● 自动归位中" : "先给建议", isAuto ? p.Success : p.Accent);
+            var orgNow = _ui.Secondary("立即整理现有文件", Glyph.Wand);
+            orgNow.Click += async (_, _) =>
+            {
+                await OneClickOrganizeDownloadsAsync();
+                if (_page == "automation")
+                    await ShowPageAsync("automation");
+            };
+            var toggleMode = _ui.Subtle(isAuto ? "切为先建议" : "切为自动归位");
+            toggleMode.Click += async (_, _) =>
+            {
+                settings.DownloadMode = isAuto ? "suggest" : "auto";
+                if (await SaveAutomationSettingsAsync(settings))
+                    await ShowPageAsync("automation");
+            };
+            var disableDl = _ui.Subtle("关闭", Glyph.Close);
+            disableDl.Click += async (_, _) =>
+            {
+                settings.DownloadWatchEnabled = false;
+                if (await SaveAutomationSettingsAsync(settings))
+                    await ShowPageAsync("automation");
+            };
+            var dlLeft = Ui.Columns("auto,*", Space3,
+                _ui.Icon(Glyph.Download, 20, isAuto ? p.Success : p.Accent),
+                Ui.V(Space1,
+                    Ui.H(Space2, _ui.Text(DisplayName(resolvedDl), FontSubtitle, bold: true), statusChip),
+                    _ui.Caption(resolvedDl),
+                    _ui.Caption(autoTargetCount > 0
+                        ? $"→ 自动分流到已设定的 {autoTargetCount} 个目标文件夹"
+                        : "→ 按高级分流规则自动分流")));
+            step2List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, dlLeft, Ui.H(Space1, orgNow, toggleMode, disableDl)), Space3));
+        }
+
+        // 所有独立监控文件夹卡片
+        foreach (var watch in watches)
+        {
+            shownAnyWatch = true;
+            var currentWatch = watch;
+            var isAutoDispatch = string.Equals(currentWatch.ProfileId, DispatchRule.AutoDispatchTarget, StringComparison.OrdinalIgnoreCase);
+            var targetLib = isAutoDispatch ? null : _libraries.FirstOrDefault(l => l.Id == currentWatch.ProfileId);
+            var (statusText, statusColor) = !currentWatch.Enabled
+                ? ("已暂停", p.TextTertiary)
+                : currentWatch.Mode == "suggest"
+                    ? ("先给建议", p.Accent)
+                    : ("● 自动归位中", p.Success);
+            var routeText = isAutoDispatch
+                ? (autoTargetCount > 0 ? $"→ 自动分流到已设定的 {autoTargetCount} 个目标文件夹" : "→ 自动分流（走高级分流规则）")
+                : (targetLib is not null
+                    ? $"→ 固定归入目标文件夹「{targetLib.Name}」" + (targetLib.Flat ? "（直接放入）" : "（按规则分子目录）")
+                    : "→ 目标文件夹已移除（请点编辑重选）");
+            routeText += currentWatch.NewOnly ? " · 仅自动处理开启后的新文件" : " · 包含已有文件";
+
+            var folderLabel = DisplayName(currentWatch.Source);
+            var organizeNow = _ui.Secondary("立即整理现有文件", Glyph.Wand);
+            organizeNow.Click += async (_, _) => await OrganizeWatchNowAsync(currentWatch.Id, folderLabel);
+
+            var toggleBtn = _ui.Subtle(currentWatch.Enabled ? "暂停" : "开启");
+            toggleBtn.Click += async (_, _) =>
+            {
+                var (reply, err) = await _agent.CallAsync(AutomationMethods.SaveWatch, IpcJson.Element(new WatchDto
+                {
+                    Id = currentWatch.Id,
+                    Source = currentWatch.Source,
+                    ProfileId = currentWatch.ProfileId,
+                    Enabled = !currentWatch.Enabled,
+                    NewOnly = currentWatch.NewOnly,
+                    Mode = currentWatch.Mode,
+                }, IpcJson.Default.WatchDto), IpcJson.Default.AutomationStatusReply);
+                if (reply is null) { ShowToast(err ?? "更新监控状态失败。", warning: true); return; }
+                _autoStatus = reply;
+                await ShowPageAsync("automation");
+            };
+
+            var editBtn = _ui.Subtle("编辑", Glyph.Edit);
+            editBtn.Click += async (_, _) => await AddWatchDialogAsync(editing: currentWatch);
+
+            var removeBtn = _ui.Subtle("移除", Glyph.Delete);
+            removeBtn.Click += async (_, _) =>
+            {
+                await _agent.CallAsync(AutomationMethods.DeleteWatch,
+                    IpcJson.Element(new PathRequest { Path = currentWatch.Id }, IpcJson.Default.PathRequest),
+                    IpcJson.Default.AutomationStatusReply);
+                ShowToast($"已取消监控“{folderLabel}”");
+                await ShowPageAsync("automation");
+            };
+
+            var left = Ui.Columns("auto,*", Space3,
+                _ui.Icon(Glyph.Automation, 20, currentWatch.Enabled && currentWatch.Mode != "suggest" ? p.Success : p.TextSecondary),
+                Ui.V(Space1,
+                    Ui.H(Space2, _ui.Text(folderLabel, FontSubtitle, bold: true), _ui.Chip(statusText, statusColor)),
+                    _ui.Caption(currentWatch.Source),
+                    _ui.Caption(routeText, p.Accent)));
+            step2List.Children.Add(_ui.Card(Ui.Columns("*,auto", Space3, left, Ui.H(Space1, organizeNow, toggleBtn, editBtn, removeBtn)), Space3));
+        }
+
+        if (!shownAnyWatch)
+        {
+            var pickMonitorBtn = _ui.Secondary("选择要监控的文件夹", Glyph.Folder);
+            pickMonitorBtn.Click += async (_, _) => await AddWatchDialogAsync();
+            step2List.Children.Add(_ui.Card(Ui.V(Space2,
+                _ui.Text("还没有添加监控文件夹", bold: true),
+                _ui.Caption("把桌面、下载、截图或微信接收文件夹设为监控后，新放进去的文件会自动归入第一步设好的目标文件夹。"),
+                pickMonitorBtn), Space4));
+        }
+        panel.Children.Add(step2List);
+
+        return panel;
+    }
+
+    private async Task EditTargetFolderDialogAsync(LibraryDto? existing)
+    {
+        var nameBox = new TextBox { Header = "目标文件夹名称", PlaceholderText = "例如：图片收藏、工作文档、安装包", Text = existing?.Name ?? "" };
+        var pathBox = new TextBox { Header = "目标文件夹路径", PlaceholderText = @"点右侧“选择文件夹…”直接选取，或输入路径", Text = existing?.Path ?? "" };
+        var pathRow = FolderPathRow(pathBox, picked =>
+        {
+            if (string.IsNullOrWhiteSpace(nameBox.Text))
+                nameBox.Text = Path.GetFileName(picked.TrimEnd('\\'));
+        });
+
+        var acceptBox = new TextBox
+        {
+            Header = "自动接收哪些文件（供监控文件夹自动分流）",
+            PlaceholderText = "例如：类型=图片 或 关键词=发票,合同 或 扩展名=pdf,docx 或 *",
+            Text = existing?.Accept ?? "类型=图片",
+        };
+        var presetRow1 = Ui.H(Space1);
+        foreach (var (label, cond) in new[]
+        {
+            ("图片", "类型=图片"),
+            ("文档/PDF", "类型=文档"),
+            ("表格/演示", "类型=表格,演示文稿"),
+            ("视频/音频", "类型=视频,音频"),
+        })
+        {
+            var c = cond;
+            var btn = _ui.Subtle(label);
+            btn.Click += (_, _) => acceptBox.Text = c;
+            presetRow1.Children.Add(btn);
+        }
+        var presetRow2 = Ui.H(Space1);
+        foreach (var (label, cond) in new[]
+        {
+            ("压缩包", "类型=压缩包"),
+            ("安装包", "扩展名=exe,msi,msix"),
+            ("发票/合同", "关键词=发票,收据,合同,协议"),
+            ("全部文件(兜底)", "*"),
+        })
+        {
+            var c = cond;
+            var btn = _ui.Subtle(label);
+            btn.Click += (_, _) => acceptBox.Text = c;
+            presetRow2.Children.Add(btn);
+        }
+        var condHint = _ui.Caption("支持：类型=图片 / 关键词=发票,合同 / 扩展名=pdf,zip / 大小=>100MB / *（兜底接收其余文件）；多条件用分号 ; 分隔。");
+        condHint.TextWrapping = TextWrapping.Wrap;
+
+        var flatCheck = new CheckBox
+        {
+            Content = "直接放进该文件夹（不建额外子目录）",
+            IsChecked = existing?.Flat ?? true,
+        };
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = existing is null ? "添加目标文件夹" : $"编辑目标文件夹 · {existing.Name}",
+            Content = Ui.V(Space2, pathRow, nameBox, _ui.Caption("点选常用接收类型（也可在下方自定义）："), presetRow1, presetRow2, acceptBox, condHint, flatCheck),
+            PrimaryButtonText = "保存目标文件夹",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = Root.ActualTheme,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            return;
+
+        var targetPath = Environment.ExpandEnvironmentVariables(pathBox.Text.Trim().Trim('"'));
+        if (targetPath.Length == 0)
+        {
+            ShowToast("请先选择或填写目标文件夹路径。", warning: true);
+            return;
+        }
+        var (reply, err) = await _agent.CallAsync(OrganizeMethods.SaveLibrary, IpcJson.Element(new CreateLibraryRequest
+        {
+            Id = existing?.Id,
+            Name = nameBox.Text.Trim(),
+            Path = targetPath,
+            Standard = existing?.Standard ?? Standards.FileType,
+            Fallback = existing?.Fallback ?? "其他",
+            Hosting = existing?.Hosting ?? "index_only",
+            Accept = acceptBox.Text.Trim(),
+            Flat = flatCheck.IsChecked == true,
+            Rules = existing?.RuleItems is { Count: > 0 } items ? items : null,
+        }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
+        if (reply is null)
+        {
+            ShowToast(err ?? "保存目标文件夹失败。", warning: true);
+            return;
+        }
+        _libraries = reply.Libraries;
+        BuildSidebar();
+        ShowToast(existing is null ? "已添加目标文件夹" : "已更新目标文件夹设置");
+        await ShowPageAsync("automation");
     }
 
     // ── 1. 建议中心 ──────────────────────────────────────────
@@ -311,7 +713,7 @@ public sealed partial class MainWindow
         {
             XamlRoot = Root.XamlRoot,
             Title = $"更改目标 · {Path.GetFileName(item.Source)}",
-            Content = box,
+            Content = FolderPathRow(box),
             PrimaryButtonText = "移动到这里",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
@@ -397,7 +799,7 @@ public sealed partial class MainWindow
         panel.Children.Add(_ui.Card(Ui.V(Space3,
             _ui.Subtitle("下载文件夹监测"),
             Ui.Columns("*,*", Space4, enableToggle, modeCombo),
-            folderBox,
+            FolderPathRow(folderBox),
             Ui.Columns("*,auto", Space2, dropAutoCheck, saveDownload)), Space4));
 
         // 分流规则列表
@@ -481,7 +883,10 @@ public sealed partial class MainWindow
             addWatch));
         foreach (var watch in _autoStatus?.Watches ?? [])
         {
-            var libName = _libraries.FirstOrDefault(l => l.Id == watch.ProfileId)?.Name ?? watch.ProfileId;
+            var isAutoDispatch = string.Equals(watch.ProfileId, DispatchRule.AutoDispatchTarget, StringComparison.OrdinalIgnoreCase);
+            var libName = isAutoDispatch
+                ? "自动分流到全部目标文件夹"
+                : _libraries.FirstOrDefault(l => l.Id == watch.ProfileId)?.Name ?? watch.ProfileId;
             var remove = _ui.Subtle("移除", Glyph.Delete);
             var watchId = watch.Id;
             remove.Click += async (_, _) =>
@@ -491,7 +896,7 @@ public sealed partial class MainWindow
             };
             panel.Children.Add(_ui.Card(Ui.Columns("*,auto", Space2,
                 Ui.V(2, Ui.H(Space2, _ui.Text(watch.Source, bold: true), _ui.Chip(watch.Mode == "suggest" ? "先建议" : "自动整理")),
-                    _ui.Caption($"归入托管库：{libName}" + (watch.NewOnly ? " · 仅监测开启后的新文件" : ""))),
+                    _ui.Caption($"去向：{libName}" + (watch.NewOnly ? " · 仅监测开启后的新文件" : ""))),
                 remove), Space3));
         }
         return panel;
@@ -576,15 +981,20 @@ public sealed partial class MainWindow
             await ShowPageAsync("automation");
     }
 
-    private async Task AddWatchDialogAsync(string? prefillSource = null)
+    private async Task AddWatchDialogAsync(string? prefillSource = null, WatchDto? editing = null)
     {
-        if (_libraries.Count == 0)
+        if (_libraries.Count == 0 && editing is null)
         {
-            ShowToast("请先在“托管库与规则”中创建一个目标托管库。", warning: true);
+            ShowToast("请先在第一步添加至少一个目标文件夹。", warning: true);
             return;
         }
-        var presets = Places.Common().Where(p => p.Name is "桌面" or "图片" or "下载").ToList();
-        var sourceBox = new TextBox { Header = "要监测的来源文件夹", Text = prefillSource ?? presets.FirstOrDefault()?.Path ?? "" };
+        var presets = Places.Common().Where(p => p.Name is "桌面" or "下载" or "图片").ToList();
+        var sourceBox = new TextBox
+        {
+            Header = "要监控的文件夹路径",
+            PlaceholderText = @"点右侧“选择文件夹…”直接选取，或输入路径",
+            Text = editing?.Source ?? prefillSource ?? presets.FirstOrDefault()?.Path ?? "",
+        };
         var presetRow = Ui.H(Space1);
         foreach (var preset in presets)
         {
@@ -593,42 +1003,66 @@ public sealed partial class MainWindow
             btn.Click += (_, _) => sourceBox.Text = pPath;
             presetRow.Children.Add(btn);
         }
-        var libCombo = new ComboBox { Header = "归入哪个托管库", HorizontalAlignment = HorizontalAlignment.Stretch };
+
+        var targetIds = new List<string> { DispatchRule.AutoDispatchTarget };
+        var libCombo = new ComboBox { Header = "新文件自动去哪里", HorizontalAlignment = HorizontalAlignment.Stretch };
+        libCombo.Items.Add("自动分流到全部已设定的目标文件夹（推荐）");
         foreach (var lib in _libraries)
-            libCombo.Items.Add($"{lib.Name}（{lib.Path}）");
-        libCombo.SelectedIndex = 0;
-        var modeCombo = new ComboBox { Header = "方式", HorizontalAlignment = HorizontalAlignment.Stretch };
-        modeCombo.Items.Add("先给建议");
-        modeCombo.Items.Add("自动整理");
-        modeCombo.SelectedIndex = 0;
-        var newOnly = new CheckBox { Content = "仅处理开启后的新文件（保留现有文件不动）", IsChecked = true };
+        {
+            targetIds.Add(lib.Id);
+            var acceptSuffix = string.IsNullOrWhiteSpace(lib.Accept) ? "" : $" · {FormatAcceptSummary(lib.Accept)}";
+            libCombo.Items.Add($"固定归入：{lib.Name}{acceptSuffix}");
+        }
+        var currentTarget = editing?.ProfileId ?? DispatchRule.AutoDispatchTarget;
+        libCombo.SelectedIndex = Math.Max(0, targetIds.IndexOf(currentTarget));
+
+        var modeCombo = new ComboBox { Header = "发现新文件时如何处理", HorizontalAlignment = HorizontalAlignment.Stretch };
+        modeCombo.Items.Add("自动归位（无需手动整理，可随时 Ctrl+Z 撤销）");
+        modeCombo.Items.Add("先给建议（放进建议中心，确认后再移动）");
+        modeCombo.SelectedIndex = editing?.Mode == "suggest" ? 1 : 0;
+
+        var newOnly = new CheckBox
+        {
+            Content = "仅自动处理开启后的新文件（不碰目录里已有的旧文件）",
+            IsChecked = editing?.NewOnly ?? true,
+        };
+        var tip = _ui.Caption("开启后可随时点监控卡片上的“立即整理现有文件”，把已有旧文件也一次性归位。");
+        tip.TextWrapping = TextWrapping.Wrap;
 
         var dialog = new ContentDialog
         {
             XamlRoot = Root.XamlRoot,
-            Title = "添加目录监测",
-            Content = Ui.V(Space2, sourceBox, presetRow, libCombo, modeCombo, newOnly),
-            PrimaryButtonText = "保存",
+            Title = editing is null ? "添加监控文件夹" : "编辑监控文件夹",
+            Content = Ui.V(Space2, FolderPathRow(sourceBox), presetRow, libCombo, modeCombo, newOnly, tip),
+            PrimaryButtonText = editing is null ? "开始监控" : "保存设置",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             RequestedTheme = Root.ActualTheme,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary)
             return;
+        var sourcePath = Environment.ExpandEnvironmentVariables(sourceBox.Text.Trim().Trim('"'));
+        if (sourcePath.Length == 0)
+        {
+            ShowToast("请先选择或填写要监控的文件夹。", warning: true);
+            return;
+        }
         var (reply, err) = await _agent.CallAsync(AutomationMethods.SaveWatch, IpcJson.Element(new WatchDto
         {
-            Source = Environment.ExpandEnvironmentVariables(sourceBox.Text.Trim().Trim('"')),
-            ProfileId = _libraries[Math.Max(0, libCombo.SelectedIndex)].Id,
-            Mode = modeCombo.SelectedIndex == 1 ? "auto" : "suggest",
+            Id = editing?.Id ?? "",
+            Source = sourcePath,
+            ProfileId = targetIds[Math.Max(0, libCombo.SelectedIndex)],
+            Mode = modeCombo.SelectedIndex == 1 ? "suggest" : "auto",
             NewOnly = newOnly.IsChecked == true,
-            Enabled = true,
+            Enabled = editing?.Enabled ?? true,
         }, IpcJson.Default.WatchDto), IpcJson.Default.AutomationStatusReply);
         if (reply is null)
         {
-            ShowToast(err ?? "添加监测失败。", warning: true);
+            ShowToast(err ?? "保存监控文件夹失败。", warning: true);
             return;
         }
         _autoStatus = reply;
+        ShowToast(editing is null ? $"已开始监控“{DisplayName(sourcePath)}”" : "已更新监控设置");
         await ShowPageAsync("automation");
     }
 
@@ -667,7 +1101,7 @@ public sealed partial class MainWindow
                 await _agent.CallAsync(OrganizeMethods.SaveLibrary, IpcJson.Element(new CreateLibraryRequest
                 {
                     Id = library.Id, Name = library.Name, Path = library.Path, Standard = library.Standard,
-                    Fallback = library.Fallback, Hosting = next, Rules = library.RuleItems,
+                    Fallback = library.Fallback, Hosting = next, Accept = library.Accept, Flat = library.Flat, Rules = library.RuleItems,
                 }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
                 await LoadLibrariesAsync();
                 ShowToast($"已将“{library.Name}”设为{hostingModes[hostingCombo.SelectedIndex].Item2}");
@@ -746,7 +1180,7 @@ public sealed partial class MainWindow
             Content = new ScrollViewer
             {
                 MaxHeight = 520,
-                Content = Ui.V(Space2, Ui.Columns("*,*", Space2, nameBox, fallbackBox), pathBox, Ui.Columns("*,*", Space2, standardCombo, hostingCombo), templateBar, rulesBox),
+                Content = Ui.V(Space2, Ui.Columns("*,*", Space2, nameBox, fallbackBox), FolderPathRow(pathBox), Ui.Columns("*,*", Space2, standardCombo, hostingCombo), templateBar, rulesBox),
             },
             PrimaryButtonText = "保存",
             CloseButtonText = "取消",
@@ -776,6 +1210,8 @@ public sealed partial class MainWindow
             Standard = Standards.All[Math.Max(0, standardCombo.SelectedIndex)],
             Fallback = fallbackBox.Text.Trim(),
             Hosting = hostings[Math.Max(0, hostingCombo.SelectedIndex)].Item1,
+            Accept = existing?.Accept,
+            Flat = existing?.Flat ?? false,
             Rules = parsedRules,
         }, IpcJson.Default.CreateLibraryRequest), IpcJson.Default.LibrariesReply);
         if (reply is null)
@@ -825,7 +1261,7 @@ public sealed partial class MainWindow
             await ShowPageAsync("automation");
         };
 
-        var panel = Ui.V(Space3, _ui.Card(Ui.V(Space2, folderBox, Ui.Columns("*,auto", Space2, scopeCombo, runBtn)), Space4));
+        var panel = Ui.V(Space3, _ui.Card(Ui.V(Space2, FolderPathRow(folderBox), Ui.Columns("*,auto", Space2, scopeCombo, runBtn)), Space4));
         if (_simRows is not null)
         {
             var autoCount = _simRows.Count(r => r.Action == "auto");

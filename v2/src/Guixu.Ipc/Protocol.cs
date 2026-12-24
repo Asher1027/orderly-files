@@ -83,7 +83,7 @@ public static class OpMethods
 
     public static bool IsMutation(string method) =>
         method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge
-            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or SuggestionMethods.Accept or BallMethods.Drop
+            or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or AutomationMethods.OrganizeWatch or SuggestionMethods.Accept or BallMethods.Drop
             or ToolMethods.BatchRenameApply or ToolMethods.ConfigImport;
 }
 
@@ -119,6 +119,7 @@ public static class AutomationMethods
     public const string SaveWatch = "automation.saveWatch";
     public const string DeleteWatch = "automation.deleteWatch";
     public const string OrganizeDownloads = "automation.organizeDownloads";
+    public const string OrganizeWatch = "automation.organizeWatch";
     public const string Simulate = "automation.simulate";
     public const string ImportLegacy = "automation.importLegacy";
 }
@@ -223,6 +224,8 @@ public sealed class LibraryDto
     [JsonPropertyName("standard")] public string Standard { get; set; } = "";
     [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
     [JsonPropertyName("hosting")] public string Hosting { get; set; } = "index_only";
+    [JsonPropertyName("accept")] public string? Accept { get; set; }
+    [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonPropertyName("rules")] public int Rules { get; set; }
     [JsonPropertyName("ruleItems")] public List<RuleDto> RuleItems { get; set; } = [];
 }
@@ -240,6 +243,8 @@ public sealed class CreateLibraryRequest
     [JsonPropertyName("standard")] public string? Standard { get; set; }
     [JsonPropertyName("fallback")] public string? Fallback { get; set; }
     [JsonPropertyName("hosting")] public string? Hosting { get; set; }
+    [JsonPropertyName("accept")] public string? Accept { get; set; }
+    [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonPropertyName("template")] public string? Template { get; set; }
     [JsonPropertyName("rules")] public List<RuleDto>? Rules { get; set; }
 }
@@ -330,7 +335,7 @@ public sealed class WatchDto
     [JsonPropertyName("profileId")] public string ProfileId { get; set; } = "";
     [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
     [JsonPropertyName("newOnly")] public bool NewOnly { get; set; } = true;
-    [JsonPropertyName("mode")] public string Mode { get; set; } = "suggest";
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "auto";
 }
 
 public sealed class DelayedFileDto

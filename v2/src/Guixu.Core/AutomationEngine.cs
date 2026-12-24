@@ -195,7 +195,7 @@ public sealed class AutomationEngine : IDisposable
                     if (decision.Action == "stay" || Paths.Same(dl, decision.TargetDirectory))
                         continue;
                     var label = decision.Library is not null
-                        ? $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}"
+                        ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
                         : Path.GetFileName(decision.TargetDirectory);
                     if (decision.Action == "delay")
                     {
@@ -236,14 +236,16 @@ public sealed class AutomationEngine : IDisposable
             }
         }
 
-        // 2. 兼容 1.4.0 的独立监测目录（watchers.json）
+        // 2. 独立监控文件夹（支持自动分流到全部目标文件夹 @dispatch，或固定归入单个目标文件夹）
         foreach (var watch in watches.Where(w => w.Enabled == true && Directory.Exists(w.Source) && !Files.IsLink(w.Source)))
         {
-            var profile = profiles.FirstOrDefault(p => p.Id == watch.ProfileId);
-            if (profile is null || !Directory.Exists(profile.Path))
+            var isAutoDispatch = string.Equals(watch.ProfileId, DispatchRule.AutoDispatchTarget, StringComparison.OrdinalIgnoreCase);
+            var profile = isAutoDispatch ? null : profiles.FirstOrDefault(p => p.Id == watch.ProfileId);
+            if (!isAutoDispatch && (profile is null || !Directory.Exists(profile.Path)))
                 continue;
+
             var excluded = (watch.Excluded ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var readyFiles = new List<string>();
+            var readyFiles = new List<FileInfo>();
             foreach (var file in SafeFiles(watch.Source))
             {
                 var norm = Paths.Key(file.FullName);
@@ -270,27 +272,114 @@ public sealed class AutomationEngine : IDisposable
                     keepPolling = true;
                     continue;
                 }
-                readyFiles.Add(file.FullName);
+                readyFiles.Add(file);
                 _attempted[key] = nowSec;
             }
             if (readyFiles.Count == 0)
                 continue;
-            var plan = ManagedRules.TransferPlan(profile, files: readyFiles);
-            if (plan.Rows.Count == 0)
+
+            var originLabel = $"{Path.GetFileName(watch.Source.TrimEnd('\\'))}监控";
+
+            if (isAutoDispatch)
+            {
+                var effective = new AutomationSettings
+                {
+                    DownloadMode = watch.Mode == "suggest" ? "suggest" : "auto",
+                    DispatchRules = settings.DispatchRules,
+                };
+                var readyRows = new List<PlanRow>();
+                var reserved = new HashSet<string>();
+                foreach (var file in readyFiles)
+                {
+                    var decision = DispatchPlanner.Evaluate(file.FullName, effective, profiles, now);
+                    if (decision.Action == "stay" || Paths.Same(watch.Source, decision.TargetDirectory))
+                        continue;
+                    var label = decision.Library is not null
+                        ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
+                        : Path.GetFileName(decision.TargetDirectory);
+                    if (decision.Action == "delay")
+                    {
+                        var ageMinutes = (now - new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero)).TotalMinutes;
+                        if (ageMinutes < decision.DelayMinutes)
+                        {
+                            var remain = Math.Max(1, (int)Math.Ceiling(decision.DelayMinutes - ageMinutes));
+                            nextDelayed[file.FullName] = new DelayedFileInfo(file.FullName, label, remain);
+                            keepPolling = true;
+                            continue;
+                        }
+                    }
+                    if (decision.Action == "suggest")
+                    {
+                        var target = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out _);
+                        if (Suggestions.UpsertPending(file.FullName, originLabel, decision.Library?.Id, label, decision.TargetRoot, target, decision.Reason))
+                            suggestionsAdded = true;
+                        continue;
+                    }
+                    var autoTarget = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out var renamed);
+                    var sig = Files.Signature(file.FullName);
+                    readyRows.Add(new PlanRow
+                    {
+                        Source = file.FullName,
+                        SourceRoot = watch.Source,
+                        Target = autoTarget,
+                        Signature = sig,
+                        Size = sig[0],
+                        Reason = decision.Reason,
+                        Conflict = renamed ? "重名，已编号" : null,
+                    });
+                }
+                if (readyRows.Count > 0)
+                    RunAutoBatch(readyRows, originLabel);
                 continue;
-            var originLabel = $"{Path.GetFileName(watch.Source.TrimEnd('\\'))}监测";
+            }
+
+            // 绑定单个目标文件夹：平铺直放或按库内子规则归位
+            List<PlanRow> singleRows;
+            string planRoot = Paths.Resolve(profile!.Path);
+            if (profile.Flat)
+            {
+                singleRows = [];
+                var reserved = new HashSet<string>();
+                foreach (var file in readyFiles)
+                {
+                    if (Paths.Same(Path.GetDirectoryName(file.FullName)!, planRoot))
+                        continue;
+                    var target = Files.FreeTarget(planRoot, file.Name, reserved, out var renamed);
+                    var sig = Files.Signature(file.FullName);
+                    singleRows.Add(new PlanRow
+                    {
+                        Source = file.FullName,
+                        SourceRoot = watch.Source,
+                        Target = target,
+                        Signature = sig,
+                        Size = sig[0],
+                        Reason = $"监控归入「{profile.Name}」",
+                        Conflict = renamed ? "重名，已编号" : null,
+                    });
+                }
+            }
+            else
+            {
+                var plan = ManagedRules.TransferPlan(profile, files: readyFiles.Select(f => f.FullName));
+                singleRows = plan.Rows;
+                planRoot = plan.Root;
+            }
+
+            if (singleRows.Count == 0)
+                continue;
             if (watch.Mode == "suggest")
             {
-                foreach (var row in plan.Rows)
+                foreach (var row in singleRows)
                 {
                     var sub = Path.GetFileName(Path.GetDirectoryName(row.Target)!);
-                    if (Suggestions.UpsertPending(row.Source, originLabel, profile.Id, $"{profile.Name} › {sub}", plan.Root, row.Target, row.Reason ?? ""))
+                    var label = profile.Flat ? profile.Name : $"{profile.Name} › {sub}";
+                    if (Suggestions.UpsertPending(row.Source, originLabel, profile.Id, label, planRoot, row.Target, row.Reason ?? ""))
                         suggestionsAdded = true;
                 }
             }
             else
             {
-                RunAutoBatch(plan.Rows, originLabel, plan.Root);
+                RunAutoBatch(singleRows, originLabel, planRoot);
             }
         }
 
@@ -391,6 +480,66 @@ public sealed class AutomationEngine : IDisposable
         if (rows.Count == 0)
             return null;
         return _exclusive(() => Operations.Organize(new OrganizePlan { Root = "", Rows = rows }, origin: "一键整理下载"));
+    }
+
+    /// <summary>一键整理任意一个已配置的监控文件夹里的现有文件（立即执行，不限仅新文件基线）。</summary>
+    public TaskRecord? OrganizeWatchNow(string watchId)
+    {
+        var watch = WatchStore.LoadWatches().FirstOrDefault(w => w.Id == watchId)
+            ?? throw new GuixuException("找不到对应的监控文件夹配置。");
+        if (!Directory.Exists(watch.Source))
+            throw new GuixuException("监控文件夹不存在。");
+
+        var settings = SettingsStore.Load();
+        var profiles = Registry.Profiles;
+        var isAutoDispatch = string.Equals(watch.ProfileId, DispatchRule.AutoDispatchTarget, StringComparison.OrdinalIgnoreCase);
+        var originLabel = $"整理{Path.GetFileName(watch.Source.TrimEnd('\\'))}";
+
+        var rows = new List<PlanRow>();
+        var reserved = new HashSet<string>();
+        var files = SafeFiles(watch.Source).Where(f => !Files.IsLocked(f.FullName)).ToList();
+
+        if (isAutoDispatch)
+        {
+            var effective = new AutomationSettings { DownloadMode = "auto", DispatchRules = settings.DispatchRules };
+            foreach (var file in files)
+            {
+                var decision = DispatchPlanner.Evaluate(file.FullName, effective, profiles);
+                if (decision.Action == "stay" || Paths.Same(watch.Source, decision.TargetDirectory))
+                    continue;
+                var target = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out var renamed);
+                var sig = Files.Signature(file.FullName);
+                rows.Add(new PlanRow
+                {
+                    Source = file.FullName, SourceRoot = watch.Source, Target = target,
+                    Signature = sig, Size = sig[0], Reason = decision.Reason, Conflict = renamed ? "重名，已编号" : null,
+                });
+            }
+            return rows.Count == 0 ? null : _exclusive(() => Operations.Organize(new OrganizePlan { Root = "", Rows = rows }, origin: originLabel));
+        }
+
+        var profile = profiles.FirstOrDefault(p => p.Id == watch.ProfileId)
+            ?? throw new GuixuException("绑定的目标文件夹已不存在。");
+        var root = Paths.Resolve(profile.Path);
+        if (profile.Flat)
+        {
+            foreach (var file in files)
+            {
+                if (Paths.Same(watch.Source, root))
+                    continue;
+                var target = Files.FreeTarget(root, file.Name, reserved, out var renamed);
+                var sig = Files.Signature(file.FullName);
+                rows.Add(new PlanRow
+                {
+                    Source = file.FullName, SourceRoot = watch.Source, Target = target,
+                    Signature = sig, Size = sig[0], Reason = $"归入「{profile.Name}」", Conflict = renamed ? "重名，已编号" : null,
+                });
+            }
+            return rows.Count == 0 ? null : _exclusive(() => Operations.Organize(new OrganizePlan { Root = root, Rows = rows }, origin: originLabel));
+        }
+
+        var plan = ManagedRules.TransferPlan(profile, files: files.Select(f => f.FullName));
+        return plan.Rows.Count == 0 ? null : _exclusive(() => Operations.Organize(plan, origin: originLabel));
     }
 
     /// <summary>拖入自动分类：生成预览或直接按分流规则归位。</summary>

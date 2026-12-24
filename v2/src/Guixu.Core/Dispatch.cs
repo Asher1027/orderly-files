@@ -12,6 +12,8 @@ public sealed class DispatchRule
 {
     /// <summary>内置目标编号：没有指定外部托管库时，按文件类型归入所在文件夹的子目录。</summary>
     public const string InPlaceTarget = "@inplace";
+    /// <summary>监控目录目标编号：按已设定的全部目标文件夹与分流规则自动分流。</summary>
+    public const string AutoDispatchTarget = "@dispatch";
 
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("name")] public string Name { get; set; } = "";
@@ -241,25 +243,32 @@ public static class DispatchPlanner
 
     public static Decision Evaluate(string filePath, AutomationSettings settings, IReadOnlyList<Profile> profiles, DateTimeOffset? now = null)
     {
-        var rules = settings.DispatchRules.Count > 0 ? settings.DispatchRules : AutomationSettings.DefaultRules(profiles);
         var sourceDir = Path.GetDirectoryName(Path.GetFullPath(filePath))!;
-        foreach (var rule in rules)
+        var hasCustomTargetAccept = profiles.Any(p => !string.IsNullOrWhiteSpace(p.Accept) && Directory.Exists(p.Path));
+
+        Decision? TryRule(DispatchRule rule)
         {
-            if (!rule.Enabled)
-                continue;
-            if (!RuleMatcher.Matches(filePath, rule.Condition, now))
-                continue;
+            if (!rule.Enabled || !RuleMatcher.Matches(filePath, rule.Condition, now))
+                return null;
             Profile? library = null;
             string targetRoot, targetDir, subReason;
             if (rule.TargetLibraryId != DispatchRule.InPlaceTarget)
             {
                 library = profiles.FirstOrDefault(p => p.Id == rule.TargetLibraryId);
                 if (library is null || !Directory.Exists(library.Path))
-                    continue;
+                    return null;
                 targetRoot = Paths.Resolve(library.Path);
-                var (sub, why) = ManagedRules.Classify(filePath, library);
-                targetDir = Path.Combine(targetRoot, sub);
-                subReason = $"{rule.Name}（{rule.Condition}）→ {library.Name} › {sub}（{why}）";
+                if (library.Flat)
+                {
+                    targetDir = targetRoot;
+                    subReason = $"{rule.Name}（{rule.Condition}）→ {library.Name}";
+                }
+                else
+                {
+                    var (sub, why) = ManagedRules.Classify(filePath, library);
+                    targetDir = Path.Combine(targetRoot, sub);
+                    subReason = $"{rule.Name}（{rule.Condition}）→ {library.Name} › {sub}（{why}）";
+                }
             }
             else
             {
@@ -268,11 +277,65 @@ public static class DispatchPlanner
                 targetDir = Path.Combine(sourceDir, group);
                 subReason = $"{rule.Name}（{rule.Condition}）→ {group}";
             }
-            // 下载监测整体设成“先建议”时，原本自动归位的规则也降为建议，除非是专门延迟后再处理或单独触发的一键整理。
             var action = settings.DownloadMode == "suggest" && rule.Action == "auto" ? "suggest" : rule.Action;
             return new Decision(rule, library, targetRoot, targetDir, action, rule.DelayMinutes, subReason);
         }
-        return new Decision(null, null, sourceDir, sourceDir, "stay", 0, "未命中任何分流规则，留在原处");
+
+        // 1. 用户显式创建的高级分流规则（非默认 preset-*）优先匹配
+        foreach (var rule in settings.DispatchRules.Where(r => !r.Id.StartsWith("preset-", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (TryRule(rule) is { } matched)
+                return matched;
+        }
+
+        // 2. 用户设定的“目标文件夹”自动接收条件（先匹配具体条件，最后匹配“* / 全部”兜底目标）
+        var orderedProfiles = profiles
+            .Where(p => !string.IsNullOrWhiteSpace(p.Accept) && Directory.Exists(p.Path))
+            .OrderBy(p => p.Accept!.Trim() is "*" or "全部" ? 1 : 0);
+        foreach (var profile in orderedProfiles)
+        {
+            var accept = profile.Accept!.Trim();
+            var matches = accept is "*" or "全部" || RuleMatcher.Matches(filePath, accept, now);
+            if (!matches)
+                continue;
+            var targetRoot = Paths.Resolve(profile.Path);
+            string targetDir, reason;
+            if (profile.Flat)
+            {
+                targetDir = targetRoot;
+                reason = $"目标文件夹「{profile.Name}」（{accept}）";
+            }
+            else
+            {
+                var (sub, why) = ManagedRules.Classify(filePath, profile);
+                targetDir = Path.Combine(targetRoot, sub);
+                reason = $"目标文件夹「{profile.Name}」› {sub}（{why}）";
+            }
+            var action = settings.DownloadMode == "suggest" ? "suggest" : "auto";
+            var syntheticRule = new DispatchRule
+            {
+                Id = "target-" + profile.Id,
+                Name = profile.Name,
+                Condition = accept,
+                TargetLibraryId = profile.Id,
+                Action = "auto",
+                Enabled = true,
+            };
+            return new Decision(syntheticRule, profile, targetRoot, targetDir, action, 0, reason);
+        }
+
+        // 3. 若用户未配置任何自定义目标文件夹接收条件，沿用默认预设分流规则
+        if (!hasCustomTargetAccept)
+        {
+            var fallbackRules = settings.DispatchRules.Count > 0 ? settings.DispatchRules : AutomationSettings.DefaultRules(profiles);
+            foreach (var rule in fallbackRules)
+            {
+                if (TryRule(rule) is { } matched)
+                    return matched;
+            }
+        }
+
+        return new Decision(null, null, sourceDir, sourceDir, "stay", 0, "未命中任何目标文件夹或分流规则，留在原处");
     }
 
     /// <summary>对一个文件夹模拟一遍分流规则或某个托管库的规则，返回逐个文件的去向。</summary>
@@ -322,7 +385,7 @@ public static class DispatchPlanner
                 }
                 var target = Files.FreeTarget(decision.TargetDirectory, entry.Name, reserved, out _);
                 var label = decision.Library is not null
-                    ? $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}"
+                    ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
                     : Path.GetFileName(decision.TargetDirectory);
                 results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? "", label, target, decision.Action, decision.DelayMinutes, decision.Reason));
             }

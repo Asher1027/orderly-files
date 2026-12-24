@@ -386,6 +386,58 @@ public sealed partial class MainWindow
                 ? null : $"撤销后文件或建议异常：{afterUndo?.Items.Count}";
         });
 
+        await Step("自动归档两步页：多目标文件夹自动接收与多监控文件夹一键整理", async () =>
+        {
+            var autoPicTarget = Path.Combine(Path.GetDirectoryName(root)!, "目标图片库");
+            var autoWatchDir = Path.Combine(Path.GetDirectoryName(root)!, "独立监控目录");
+            Directory.CreateDirectory(autoPicTarget);
+            Directory.CreateDirectory(autoWatchDir);
+            File.WriteAllText(Path.Combine(autoWatchDir, "测试截图.png"), "png");
+
+            var (libsReply, libErr) = await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.SaveLibrary,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.CreateLibraryRequest
+                {
+                    Name = "图片目标", Path = autoPicTarget, Accept = "类型=图片", Flat = true,
+                }, Guixu.Ipc.IpcJson.Default.CreateLibraryRequest),
+                Guixu.Ipc.IpcJson.Default.LibrariesReply);
+            if (libsReply is null)
+                return $"保存平铺目标文件夹失败：{libErr}";
+            await LoadLibrariesAsync();
+
+            var (watchReply, wErr) = await _agent.CallAsync(Guixu.Ipc.AutomationMethods.SaveWatch,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.WatchDto
+                {
+                    Source = autoWatchDir, ProfileId = Guixu.Core.DispatchRule.AutoDispatchTarget, Mode = "auto", NewOnly = true, Enabled = true,
+                }, Guixu.Ipc.IpcJson.Default.WatchDto),
+                Guixu.Ipc.IpcJson.Default.AutomationStatusReply);
+            if (watchReply is null)
+                return $"添加多目标监控失败：{wErr}";
+            var watchId = watchReply.Watches.First(w => Same(w.Source, autoWatchDir)).Id;
+
+            _autoTab = "overview";
+            await ShowPageAsync("automation");
+            await NextFrame();
+            await Task.Delay(200);
+            var overviewText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!overviewText.Contains("第一步 · 目标文件夹") || !overviewText.Contains("第二步 · 监控文件夹") || !overviewText.Contains("图片目标") || !overviewText.Contains("● 自动归位中"))
+                return $"自动归档两步页渲染不完整：{overviewText[..Math.Min(350, overviewText.Length)]}";
+
+            await OrganizeWatchNowAsync(watchId, "独立监控目录");
+            var movedPic = Path.Combine(autoPicTarget, "测试截图.png");
+            var ok = File.Exists(movedPic) && Directory.GetDirectories(autoPicTarget).Length == 0;
+            // 清理本步创建的监控与目标，避免影响后续测试
+            await _agent.CallAsync(Guixu.Ipc.AutomationMethods.DeleteWatch,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = watchId }, Guixu.Ipc.IpcJson.Default.PathRequest),
+                Guixu.Ipc.IpcJson.Default.AutomationStatusReply);
+            var picLibId = libsReply.Libraries.First(l => Same(l.Path, autoPicTarget)).Id;
+            await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.DeleteLibrary,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = picLibId }, Guixu.Ipc.IpcJson.Default.PathRequest),
+                Guixu.Ipc.IpcJson.Default.LibrariesReply);
+            await LoadLibrariesAsync();
+            ClosePage();
+            return ok ? null : "多监控一键整理未将图片直接移入平铺目标文件夹";
+        });
+
         await Step("一键整理下载、时间线自动来源标签与设置页", async () =>
         {
             var contract = Path.Combine(stage2DlDir, "年度采购合同.pdf");

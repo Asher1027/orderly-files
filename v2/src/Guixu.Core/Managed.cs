@@ -24,6 +24,10 @@ public sealed class Profile
     [JsonPropertyName("fallback")] public string Fallback { get; set; } = "";
     /// <summary>文件夹托管三档：index_only（仅索引，默认）、suggest（先建议）、auto（自动整理根目录新文件）。</summary>
     [JsonPropertyName("hosting")] public string? Hosting { get; set; }
+    /// <summary>自动接收条件（供监控文件夹自动分流使用，如“类型=图片”“关键词=发票,合同”或“*”表示接收全部）。</summary>
+    [JsonPropertyName("accept")] public string? Accept { get; set; }
+    /// <summary>为 true 时文件直接放入该目标文件夹根目录，不额外建子目录；为 false 时按内部规则继续分子目录。</summary>
+    [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
 
     public Profile Clone() => new()
@@ -35,6 +39,8 @@ public sealed class Profile
         Rules = [.. Rules.Select(rule => rule.Clone())],
         Fallback = Fallback,
         Hosting = Hosting,
+        Accept = Accept,
+        Flat = Flat,
         Extra = Extra is null ? null : new(Extra),
     };
 }
@@ -428,20 +434,33 @@ public sealed class Registry
         var root = Paths.Resolve(profile.Path);
         if (Profiles.Any(other => other.Id != profile.Id && Paths.Same(other.Path, root)))
             throw new GuixuException("这个文件夹已经被托管。");
-        var names = profile.Rules.Select(rule => rule.Name).Append(profile.Fallback).ToList();
-        foreach (var name in names)
+        if (!profile.Flat)
         {
-            var child = Path.Combine(root, name);
-            Paths.Validate(root, Path.Combine(child, "__check__"));
-            if (File.Exists(child))
-                throw new GuixuException($"存在同名文件，无法创建子文件夹：{name}");
+            var names = profile.Rules.Select(rule => rule.Name).Append(profile.Fallback).ToList();
+            foreach (var name in names)
+            {
+                var child = Path.Combine(root, name);
+                Paths.Validate(root, Path.Combine(child, "__check__"));
+                if (File.Exists(child))
+                    throw new GuixuException($"存在同名文件，无法创建子文件夹：{name}");
+            }
+            Directory.CreateDirectory(root);
+            foreach (var name in names)
+                Directory.CreateDirectory(Path.Combine(root, name));
         }
-        Directory.CreateDirectory(root);
-        foreach (var name in names)
-            Directory.CreateDirectory(Path.Combine(root, name));
+        else
+        {
+            Directory.CreateDirectory(root);
+        }
         var saved = profile.Clone();
         saved.Path = root;
-        Write([.. Profiles.Where(other => other.Id != saved.Id), saved]);
+        var next = Profiles.ToList();
+        var existingIndex = next.FindIndex(other => other.Id == saved.Id);
+        if (existingIndex >= 0)
+            next[existingIndex] = saved;
+        else
+            next.Add(saved);
+        Write(next);
         return saved;
     }
 

@@ -363,6 +363,9 @@ public sealed class AgentServer
                 {
                     rules = ManagedRules.Preset(standard);
                 }
+                var accept = string.IsNullOrWhiteSpace(create.Accept) ? null : create.Accept.Trim();
+                if (accept is not null && accept is not ("*" or "全部"))
+                    RuleMatcher.Parse(accept);
                 registry.Save(new Profile
                 {
                     Id = string.IsNullOrWhiteSpace(create.Id) ? Guid.NewGuid().ToString("N")[..12] : create.Id,
@@ -372,6 +375,8 @@ public sealed class AgentServer
                     Rules = rules,
                     Fallback = string.IsNullOrWhiteSpace(create.Fallback) ? "其他" : create.Fallback.Trim(),
                     Hosting = string.IsNullOrWhiteSpace(create.Hosting) ? "index_only" : create.Hosting,
+                    Accept = accept,
+                    Flat = create.Flat,
                 });
                 automation?.Reload();
                 return ReplyLibraries();
@@ -441,6 +446,8 @@ public sealed class AgentServer
                 Standard = profile.Standard,
                 Fallback = profile.Fallback,
                 Hosting = profile.Hosting ?? "index_only",
+                Accept = profile.Accept,
+                Flat = profile.Flat,
                 Rules = profile.Rules.Count,
                 RuleItems = [.. profile.Rules.Select(r => new RuleDto { Name = r.Name, Match = r.Match })],
             })],
@@ -588,25 +595,33 @@ public sealed class AgentServer
             case AutomationMethods.SaveWatch:
                 var w = request.Payload?.Deserialize(IpcJson.Default.WatchDto) ?? new WatchDto();
                 if (string.IsNullOrWhiteSpace(w.Source) || !Directory.Exists(w.Source))
-                    throw new GuixuException("要监测的文件夹不存在。");
-                if (string.IsNullOrWhiteSpace(w.ProfileId))
-                    throw new GuixuException("请选择目标托管库。");
+                    throw new GuixuException("要监控的文件夹不存在。");
+                var resolvedSource = Paths.Resolve(w.Source);
+                var targetId = string.IsNullOrWhiteSpace(w.ProfileId) ? DispatchRule.AutoDispatchTarget : w.ProfileId.Trim();
                 var watches = automation.WatchStore.LoadWatches();
-                var id = string.IsNullOrWhiteSpace(w.Id) ? Guid.NewGuid().ToString("N")[..12] : w.Id;
-                var existing = watches.FirstOrDefault(x => x.Id == id);
+                var existing = !string.IsNullOrWhiteSpace(w.Id)
+                    ? watches.FirstOrDefault(x => x.Id == w.Id)
+                    : watches.FirstOrDefault(x => Paths.Same(x.Source, resolvedSource));
+                var id = existing?.Id ?? (string.IsNullOrWhiteSpace(w.Id) ? Guid.NewGuid().ToString("N")[..12] : w.Id);
+                var sameSource = existing is not null && Paths.Same(existing.Source, resolvedSource);
                 var config = new WatchConfig
                 {
                     Id = id,
-                    Source = Paths.Resolve(w.Source),
-                    ProfileId = w.ProfileId,
+                    Source = resolvedSource,
+                    ProfileId = targetId,
                     Enabled = w.Enabled,
                     NewOnly = w.NewOnly,
-                    Mode = w.Mode is "auto" ? "auto" : "suggest",
-                    Baseline = w.NewOnly ? (existing?.Baseline ?? WatchScanner.Baseline(w.Source)) : null,
-                    Excluded = existing?.Excluded,
+                    Mode = w.Mode is "suggest" ? "suggest" : "auto",
+                    Baseline = w.NewOnly ? (sameSource && existing?.Baseline is not null ? existing.Baseline : WatchScanner.Baseline(resolvedSource)) : null,
+                    Excluded = sameSource ? existing?.Excluded : null,
                 };
-                watches = [.. watches.Where(x => x.Id != id), config];
-                automation.WatchStore.SaveWatches(watches);
+                var nextWatches = watches.ToList();
+                var watchIdx = nextWatches.FindIndex(x => x.Id == id);
+                if (watchIdx >= 0)
+                    nextWatches[watchIdx] = config;
+                else
+                    nextWatches.Add(config);
+                automation.WatchStore.SaveWatches(nextWatches);
                 automation.Reload();
                 return ReplyAutomation();
             case AutomationMethods.DeleteWatch:
@@ -619,6 +634,12 @@ public sealed class AgentServer
                 if (record is null)
                     return request.Reply(IpcJson.Element(new OpReply { Kind = OpKind.Organize, Status = "skipped", Message = "下载文件夹里没有需要整理的文件。" }, IpcJson.Default.OpReply));
                 return request.Reply(IpcJson.Element(ReplyFor(automation.Operations, record), IpcJson.Default.OpReply));
+            case AutomationMethods.OrganizeWatch:
+                var watchId = request.Payload?.Deserialize(IpcJson.Default.PathRequest)?.Path ?? "";
+                var watchRec = automation.OrganizeWatchNow(watchId);
+                if (watchRec is null)
+                    return request.Reply(IpcJson.Element(new OpReply { Kind = OpKind.Organize, Status = "skipped", Message = "该监控文件夹里没有命中规则的待整理文件。" }, IpcJson.Default.OpReply));
+                return request.Reply(IpcJson.Element(ReplyFor(automation.Operations, watchRec), IpcJson.Default.OpReply));
             case AutomationMethods.Simulate:
                 var sim = request.Payload?.Deserialize(IpcJson.Default.SimulateRequest) ?? new SimulateRequest();
                 var rows = DispatchPlanner.Simulate(sim.Folder, automation.SettingsStore.Load(), automation.Registry.Profiles, sim.ProfileId);
