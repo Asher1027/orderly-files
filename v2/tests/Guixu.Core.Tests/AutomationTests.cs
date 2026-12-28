@@ -341,4 +341,22 @@ public sealed class AutomationTests : IDisposable
         Assert.True(File.Exists(Path.Combine(targetPics, "历史旧图.png")));
         Assert.False(File.Exists(oldFile));
     }
+
+    [Fact]
+    public void SuggestionStore_observe_habit_extracts_keywords_and_tolerates_numeric_names()
+    {
+        var libDir = _temp.Dir("工作资料");
+        var profiles = new List<Profile> { new() { Id = "lib-1", Name = "工作资料", Path = libDir } };
+        var store = new SuggestionStore(_temp.At("suggestions.sqlite3"));
+
+        store.ObserveHabit(_temp.At("20260901_报销发票_01.pdf"), Path.Combine(libDir, "发票", "a.pdf"), profiles);
+        store.ObserveHabit(_temp.At("20260902-报销发票(2).pdf"), Path.Combine(libDir, "发票", "b.pdf"), profiles);
+        store.ObserveHabit(_temp.At("20260903 报销发票 03.pdf"), Path.Combine(libDir, "发票", "c.pdf"), profiles);
+        store.ObserveHabit(_temp.At("20260904_001.pdf"), Path.Combine(libDir, "发票", "d.pdf"), profiles);
+
+        var habit = store.TopHabit();
+        Assert.NotNull(habit);
+        Assert.Equal("报销发票", habit!.Keyword);
+        Assert.Equal(3, habit.Count);
+    }
 }

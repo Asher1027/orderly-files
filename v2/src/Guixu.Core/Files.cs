@@ -114,6 +114,20 @@ public static class Files
     /// <summary>小写、不带点的扩展名。</summary>
     public static string Extension(string name) => Suffix(name).ToLowerInvariant().TrimStart('.');
 
+    /// <summary>系统元数据、隐藏点文件、Office 临时锁文件与未下载完临时文件，不参与自动分类与扫描。</summary>
+    public static bool IsIgnoredSystemOrTemp(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return true;
+        if (name.StartsWith('.') || name.StartsWith("~$", StringComparison.Ordinal))
+            return true;
+        if (name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("thumbs.db", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ehthumbs.db", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return Suffix(name).ToLowerInvariant() is ".tmp" or ".part" or ".crdownload" or ".opdownload" or ".partial";
+    }
+
     public static string SkipReason(string source, IReadOnlySet<string>? allowed = null)
     {
         if (IsLink(source))
@@ -123,8 +137,8 @@ public static class Files
         var name = Path.GetFileName(source);
         if (name.StartsWith('.'))
             return "隐藏名称，未处理";
-        if (Suffix(name).ToLowerInvariant() is ".tmp" or ".part" or ".crdownload")
-            return "临时或未下载完成的文件";
+        if (IsIgnoredSystemOrTemp(name))
+            return "系统或临时文件，未处理";
         if (allowed is { Count: > 0 } && !allowed.Contains(Extension(name)))
             return "不符合扩展名筛选";
         return "";

@@ -386,13 +386,41 @@ public sealed partial class MainWindow
                 ? null : $"撤销后文件或建议异常：{afterUndo?.Items.Count}";
         });
 
-        await Step("自动归档两步页：多目标文件夹自动接收与多监控文件夹一键整理", async () =>
+        await Step("自动归档两步页、独立 AI 配置上层标签页与目录结构扫描", async () =>
         {
             var autoPicTarget = Path.Combine(Path.GetDirectoryName(root)!, "目标图片库");
+            var autoWorkTarget = Path.Combine(Path.GetDirectoryName(root)!, "已有结构目标库");
             var autoWatchDir = Path.Combine(Path.GetDirectoryName(root)!, "独立监控目录");
             Directory.CreateDirectory(autoPicTarget);
+            Directory.CreateDirectory(Path.Combine(autoWorkTarget, "合同协议"));
+            Directory.CreateDirectory(Path.Combine(autoWorkTarget, "财务发票"));
+            File.WriteAllText(Path.Combine(autoWorkTarget, "合同协议", "历史框架合同.txt"), "历史合同");
             Directory.CreateDirectory(autoWatchDir);
             File.WriteAllText(Path.Combine(autoWatchDir, "测试截图.png"), "png");
+
+            // 1. 扫描已有结构的文件夹，确认识别出已有子目录且保存时不塞入“文档/图片”空目录
+            var (scanReply, scanErr) = await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.ScanFolder,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.FolderScanRequest { Path = autoWorkTarget, UseAi = false }, Guixu.Ipc.IpcJson.Default.FolderScanRequest),
+                Guixu.Ipc.IpcJson.Default.FolderScanReply);
+            if (scanReply is null || !scanReply.HasExistingCategories || scanReply.Subfolders.Count != 2)
+                return $"文件夹结构扫描异常：{scanErr ?? scanReply?.LocalSummary}";
+
+            var (workLibReply, workLibErr) = await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.SaveLibrary,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.CreateLibraryRequest
+                {
+                    Name = "已有结构库",
+                    Path = autoWorkTarget,
+                    AiDescription = "合同与协议放合同协议，报销和发票放财务发票",
+                    FolderSummary = scanReply.LocalSummary,
+                    PreferExistingFolders = true,
+                    KnownSubfolders = scanReply.Subfolders,
+                    Flat = false,
+                }, Guixu.Ipc.IpcJson.Default.CreateLibraryRequest),
+                Guixu.Ipc.IpcJson.Default.LibrariesReply);
+            if (workLibReply is null)
+                return $"保存已有结构托管库失败：{workLibErr}";
+            if (Directory.Exists(Path.Combine(autoWorkTarget, "文档")) || Directory.Exists(Path.Combine(autoWorkTarget, "图片")))
+                return "保存已有结构托管库时错误地创建了泛化“文档/图片”空目录";
 
             var (libsReply, libErr) = await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.SaveLibrary,
                 Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.CreateLibraryRequest
@@ -419,8 +447,18 @@ public sealed partial class MainWindow
             await NextFrame();
             await Task.Delay(200);
             var overviewText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
-            if (!overviewText.Contains("AI 智能分流") || !overviewText.Contains("第一步 · 目标文件夹") || !overviewText.Contains("第二步 · 监控文件夹") || !overviewText.Contains("图片目标") || !overviewText.Contains("存放截图和设计图片") || !overviewText.Contains("● 自动归位中"))
-                return $"自动归档两步页渲染不完整：{overviewText[..Math.Min(350, overviewText.Length)]}";
+            if (!overviewText.Contains("AI 配置") || !overviewText.Contains("AI 智能分流") || !overviewText.Contains("第一步 · 目标文件夹") || !overviewText.Contains("第二步 · 监控文件夹") || !overviewText.Contains("图片目标") || !overviewText.Contains("存放截图和设计图片") || !overviewText.Contains("沿用 2 个已有子目录") || !overviewText.Contains("● 自动归位中"))
+                return $"自动归档两步页渲染不完整：{overviewText[..Math.Min(400, overviewText.Length)]}";
+
+            // 2. 切到独立的“AI 配置”上层标签页验证渲染与截图
+            _autoTab = "ai";
+            await ShowPageAsync("automation");
+            await NextFrame();
+            await Task.Delay(200);
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".automation-ai.png"));
+            var aiTabText = string.Join("\n", Texts(PageHost.Content as Microsoft.UI.Xaml.DependencyObject));
+            if (!aiTabText.Contains("AI 智能分类配置") || !aiTabText.Contains("模型服务商与接口") || !aiTabText.Contains("分类优先级与内容预读") || !aiTabText.Contains("测试连接") || !aiTabText.Contains("保存 AI 配置"))
+                return $"独立 AI 配置标签页渲染不完整：{aiTabText[..Math.Min(400, aiTabText.Length)]}";
 
             await OrganizeWatchNowAsync(watchId, "独立监控目录");
             var movedPic = Path.Combine(autoPicTarget, "测试截图.png");
@@ -430,8 +468,12 @@ public sealed partial class MainWindow
                 Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = watchId }, Guixu.Ipc.IpcJson.Default.PathRequest),
                 Guixu.Ipc.IpcJson.Default.AutomationStatusReply);
             var picLibId = libsReply.Libraries.First(l => Same(l.Path, autoPicTarget)).Id;
+            var workLibId = libsReply.Libraries.First(l => Same(l.Path, autoWorkTarget)).Id;
             await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.DeleteLibrary,
                 Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = picLibId }, Guixu.Ipc.IpcJson.Default.PathRequest),
+                Guixu.Ipc.IpcJson.Default.LibrariesReply);
+            await _agent.CallAsync(Guixu.Ipc.OrganizeMethods.DeleteLibrary,
+                Guixu.Ipc.IpcJson.Element(new Guixu.Ipc.PathRequest { Path = workLibId }, Guixu.Ipc.IpcJson.Default.PathRequest),
                 Guixu.Ipc.IpcJson.Default.LibrariesReply);
             await LoadLibrariesAsync();
             ClosePage();
@@ -462,6 +504,60 @@ public sealed partial class MainWindow
             ClosePage();
             return settingsText.Contains("后台常驻、系统集成与回收区") && settingsText.Contains("全局快速搜索索引") && settingsText.Contains("桌面悬浮球与全局快速搜索") && settingsText.Contains("配置导出与导入")
                 ? null : "设置页渲染不完整";
+        });
+
+        await Step("主按钮悬停可见性与新手引导聚光灯遮罩", async () =>
+        {
+            if (!_tools.TryGetValue("organize", out var orgBtn))
+                return "缺少工具条主按钮 organize";
+            if (orgBtn.Resources["ButtonBackgroundPointerOver"] is not Microsoft.UI.Xaml.Media.SolidColorBrush hoverBrush
+                || hoverBrush.Color.A < 220)
+                return "主按钮悬停背景色未正确配置";
+            var c = hoverBrush.Color;
+            if (Root.ActualTheme == Microsoft.UI.Xaml.ElementTheme.Light && c.R > 210 && c.G > 210)
+                return "浅色主题主按钮悬停背景过于泛白，存在淡化不可见风险";
+            if (Root.ActualTheme == Microsoft.UI.Xaml.ElementTheme.Dark && (c.B < 140 || c.R < 70 || c.R > 235))
+                return $"深色主题主按钮悬停背景对比度异常：#{c.R:X2}{c.G:X2}{c.B:X2}";
+
+            await StartOnboardingTourAsync(persistOnFinish: false);
+            await NextFrame();
+            if (OnboardingHost.Visibility != Microsoft.UI.Xaml.Visibility.Visible || !_onboardingActive)
+                return "新手引导聚光灯浮层未显示";
+            if (_onboardingHole.Width < 20 || _onboardingHole.Height < 20)
+                return "第 1 步聚光灯挖孔区域为空";
+            var step1Text = string.Join("\n", Texts(OnboardingHost));
+            if (!step1Text.Contains("跳过引导") || !step1Text.Contains("第 1 / 5 步"))
+                return $"新手引导第 1 步文案缺失：{step1Text}";
+
+            await AdvanceOnboardingStepAsync(+1); // 第 2 步：整理此文件夹主按钮
+            await NextFrame();
+            if (_onboardingHole.Width < 40 || _onboardingHole.Height < 20)
+                return "第 2 步整理按钮聚光灯挖孔异常";
+            await SaveShotAsync(Path.ChangeExtension(reportPath, ".onboarding.png"));
+
+            await AdvanceOnboardingStepAsync(+1); // 第 3 步：侧栏自动化
+            await NextFrame();
+            if (_onboardingHole.Width < 60 || _onboardingHole.Height < 20)
+                return "第 3 步侧栏自动化聚光灯挖孔异常";
+
+            // 模拟用户直接点击高亮的侧栏「自动化」入口，验证自动推进到第 4 步
+            await ShowPageAsync("automation");
+            OnOnboardingAutomationOpened();
+            await Task.Delay(120);
+            await NextFrame();
+            if (_onboardingStep != 3 || _onboardingHole.Width < 40 || _onboardingHole.Height < 20)
+                return $"第 3 步点击自动化推进至第 4 步失败：step={_onboardingStep}, hole={_onboardingHole.Width:F0}x{_onboardingHole.Height:F0}";
+
+            await AdvanceOnboardingStepAsync(+1); // 第 5 步：AI 配置标签
+            await NextFrame();
+            if (_onboardingHole.Width < 30 || _onboardingHole.Height < 20)
+                return "第 5 步 AI 配置标签聚光灯挖孔异常";
+
+            await FinishOnboardingTourAsync(skipped: true);
+            await NextFrame();
+            ClosePage();
+            return OnboardingHost.Visibility == Microsoft.UI.Xaml.Visibility.Collapsed && !_onboardingActive
+                ? null : "跳过新手引导后浮层未关闭";
         });
 
         await Step("窗口内搜索：Ctrl+F 当前文件夹范围与全局范围", async () =>

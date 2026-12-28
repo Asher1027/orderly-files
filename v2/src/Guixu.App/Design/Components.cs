@@ -35,6 +35,16 @@ public sealed class Ui(Palette palette)
 
     public static Color Tint(Color color, byte alpha) => Color.FromArgb(alpha, color.R, color.G, color.B);
 
+    public static Color Mix(Color from, Color to, double ratio)
+    {
+        var t = Math.Clamp(ratio, 0.0, 1.0);
+        return Color.FromArgb(
+            (byte)Math.Round(from.A + (to.A - from.A) * t),
+            (byte)Math.Round(from.R + (to.R - from.R) * t),
+            (byte)Math.Round(from.G + (to.G - from.G) * t),
+            (byte)Math.Round(from.B + (to.B - from.B) * t));
+    }
+
     // ── 文字与图标 ───────────────────────────────────────────
 
     public TextBlock Text(string text, double size = FontBody, Color? color = null, bool bold = false, bool wrap = false) => new()
@@ -132,36 +142,84 @@ public sealed class Ui(Palette palette)
 
     // ── 按钮与输入 ───────────────────────────────────────────
 
-    private Button MakeButton(string text, string? glyph, Color background, Color foreground, Color? border)
+    private Button MakeButton(
+        string text,
+        string? glyph,
+        Color background,
+        Color foreground,
+        Color? border,
+        Color? hoverBackground = null,
+        Color? pressedBackground = null,
+        Color? hoverBorder = null,
+        Color? pressedBorder = null)
     {
         var content = H(Space2);
         if (glyph is not null)
             content.Children.Add(Icon(glyph, 14, foreground));
         if (text.Length > 0)
             content.Children.Add(Text(text, FontBody, foreground));
-        return new Button
+        var restingBorder = border ?? Color.FromArgb(0, 0, 0, 0);
+        var button = new Button
         {
             Content = content,
             Background = Brush(background),
-            BorderBrush = Brush(border ?? Color.FromArgb(0, 0, 0, 0)),
+            Foreground = Brush(foreground),
+            BorderBrush = Brush(restingBorder),
             BorderThickness = new Thickness(border is null ? 0 : 1),
             CornerRadius = RadiusMedium,
             Padding = text.Length > 0 ? new Thickness(Space3, 6, Space3, 6) : new Thickness(Space2),
             MinHeight = 32,
         };
+        var hoverBg = hoverBackground ?? P.Hover;
+        var pressedBg = pressedBackground ?? hoverBg;
+        var disabledBg = background.A == 0 ? background : Tint(background, 0x7A);
+        var hoverBd = hoverBorder ?? restingBorder;
+        var pressedBd = pressedBorder ?? hoverBd;
+        var disabledBd = restingBorder.A == 0 ? restingBorder : Tint(restingBorder, 0x66);
+        var disabledFg = Tint(foreground, 0x88);
+
+        button.Resources["ButtonBackgroundPointerOver"] = Brush(hoverBg);
+        button.Resources["ButtonBackgroundPressed"] = Brush(pressedBg);
+        button.Resources["ButtonBackgroundDisabled"] = Brush(disabledBg);
+        button.Resources["ButtonBorderBrushPointerOver"] = Brush(hoverBd);
+        button.Resources["ButtonBorderBrushPressed"] = Brush(pressedBd);
+        button.Resources["ButtonBorderBrushDisabled"] = Brush(disabledBd);
+        button.Resources["ButtonForegroundPointerOver"] = Brush(foreground);
+        button.Resources["ButtonForegroundPressed"] = Brush(foreground);
+        button.Resources["ButtonForegroundDisabled"] = Brush(disabledFg);
+        return button;
     }
 
-    /// <summary>主按钮：一个界面里只应该有一个。</summary>
-    public Button Primary(string text, string? glyph = null) => MakeButton(text, glyph, P.Accent, P.OnAccent, null);
+    /// <summary>主按钮：一个界面里只应该有一个。悬停时略微淡化但保持高对比度清晰可见。</summary>
+    public Button Primary(string text, string? glyph = null) => MakeButton(
+        text, glyph, P.Accent, P.OnAccent, null,
+        hoverBackground: Mix(P.Accent, P.SurfaceContent, 0.14),
+        pressedBackground: P.AccentHover);
 
-    public Button Secondary(string text, string? glyph = null) => MakeButton(text, glyph, P.SurfaceRaised, P.TextPrimary, P.Stroke);
+    public Button Secondary(string text, string? glyph = null) => MakeButton(
+        text, glyph, P.SurfaceRaised, P.TextPrimary, P.Stroke,
+        hoverBackground: Mix(P.SurfaceRaised, P.TextPrimary, 0.05),
+        pressedBackground: Mix(P.SurfaceRaised, P.TextPrimary, 0.10),
+        hoverBorder: P.Stroke,
+        pressedBorder: P.Stroke);
 
     /// <summary>次要操作和工具条按钮：没有底色。</summary>
-    public Button Subtle(string text, string? glyph = null) => MakeButton(text, glyph, Color.FromArgb(0, 0, 0, 0), P.TextPrimary, null);
+    public Button Subtle(string text, string? glyph = null) => MakeButton(
+        text, glyph, Color.FromArgb(0, 0, 0, 0), P.TextPrimary, null,
+        hoverBackground: P.Hover,
+        pressedBackground: Tint(P.TextPrimary, 0x1A));
 
-    public Button Danger(string text, string? glyph = null) => MakeButton(text, glyph, P.SurfaceRaised, P.Danger, Tint(P.Danger, 0x66));
+    public Button Danger(string text, string? glyph = null) => MakeButton(
+        text, glyph, P.SurfaceRaised, P.Danger, Tint(P.Danger, 0x66),
+        hoverBackground: Mix(P.SurfaceRaised, P.Danger, 0.09),
+        pressedBackground: Mix(P.SurfaceRaised, P.Danger, 0.16),
+        hoverBorder: P.Danger,
+        pressedBorder: P.Danger);
 
-    public Button IconButton(string glyph) => MakeButton("", glyph, Color.FromArgb(0, 0, 0, 0), P.TextSecondary, null);
+    public Button IconButton(string glyph) => MakeButton(
+        "", glyph, Color.FromArgb(0, 0, 0, 0), P.TextSecondary, null,
+        hoverBackground: P.Hover,
+        pressedBackground: Tint(P.TextPrimary, 0x1A));
 
     /// <summary>输入框外观（静态）：凹陷底色、8 圆角。</summary>
     public Border Input(string placeholder, string? glyph = null, double width = double.NaN, bool focused = false)

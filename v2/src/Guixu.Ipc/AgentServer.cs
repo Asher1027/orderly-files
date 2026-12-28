@@ -340,6 +340,37 @@ public sealed class AgentServer
         {
             case OrganizeMethods.Libraries:
                 return ReplyLibraries();
+            case OrganizeMethods.ScanFolder:
+                var scanReq = request.Payload?.Deserialize(IpcJson.Default.FolderScanRequest) ?? new FolderScanRequest();
+                var scanPath = string.IsNullOrWhiteSpace(scanReq.Path) ? throw new GuixuException("请先选择要扫描的文件夹。") : scanReq.Path.Trim();
+                AiFolderAnalysis analysis;
+                if (automation is not null)
+                {
+                    var aiCfg = automation.SettingsStore.Load().Ai ?? new AiDispatchConfig();
+                    analysis = automation.Ai.AnalyzeFolder(scanPath, aiCfg, scanReq.Description, useAi: scanReq.UseAi != false);
+                }
+                else
+                {
+                    analysis = new AiFolderAnalysis { Snapshot = FolderStructureScanner.Scan(scanPath), UsedAi = false };
+                }
+                var snap = analysis.Snapshot;
+                return request.Reply(IpcJson.Element(new FolderScanReply
+                {
+                    Path = snap.Path,
+                    HasExistingCategories = snap.HasExistingCategories,
+                    RootFileCount = snap.RootFileCount,
+                    TotalFileCount = snap.TotalFileCount,
+                    LocalSummary = snap.LocalSummary,
+                    AiSummary = snap.AiSummary,
+                    SuggestedDescription = snap.SuggestedDescription,
+                    UsedAi = analysis.UsedAi,
+                    Error = analysis.Error,
+                    RootSampleFiles = snap.RootSampleFiles,
+                    Subfolders = [.. snap.Subfolders.Select(s => new FolderCategoryDto
+                    {
+                        Name = s.Name, FileCount = s.FileCount, SampleFiles = s.SampleFiles, DominantTypes = s.DominantTypes, Summary = s.Summary,
+                    })],
+                }, IpcJson.Default.FolderScanReply));
             case OrganizeMethods.CreateLibrary or OrganizeMethods.SaveLibrary:
                 if (registry is null)
                     return request.Fail("后台服务没有启用托管库清单。");
@@ -348,6 +379,28 @@ public sealed class AgentServer
                 var name = string.IsNullOrWhiteSpace(create.Name) ? Path.GetFileName(path.TrimEnd('\\')) : create.Name.Trim();
                 if (string.IsNullOrWhiteSpace(name))
                     throw new GuixuException("请给托管库起一个名称。");
+                var existingLib = !string.IsNullOrWhiteSpace(create.Id)
+                    ? registry.Profiles.FirstOrDefault(p => p.Id == create.Id)
+                    : null;
+                var samePath = existingLib is not null && Paths.Same(existingLib.Path, path);
+                var aiDesc = string.IsNullOrWhiteSpace(create.AiDescription) ? null : create.AiDescription.Trim();
+                var liveScan = Directory.Exists(path)
+                    ? FolderStructureScanner.Scan(path, existingSummaries: samePath ? existingLib?.KnownSubfolders : null)
+                    : null;
+                var liveSubNames = liveScan?.Subfolders.Select(s => s.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var clientSubValid = create.KnownSubfolders is { Count: > 0 }
+                    && (liveSubNames is null || create.KnownSubfolders.All(s => liveSubNames.Contains(s.Name)));
+                var knownSubfolders = clientSubValid
+                    ? [.. create.KnownSubfolders!.Select(s => new FolderCategoryInfo
+                    {
+                        Name = s.Name, FileCount = s.FileCount, SampleFiles = s.SampleFiles, DominantTypes = s.DominantTypes, Summary = s.Summary,
+                    })]
+                    : liveScan?.Subfolders;
+                var folderSummary = !string.IsNullOrWhiteSpace(create.FolderSummary) && (samePath || clientSubValid || existingLib is null)
+                    ? create.FolderSummary.Trim()
+                    : (samePath && !string.IsNullOrWhiteSpace(existingLib?.FolderSummary) ? existingLib.FolderSummary : liveScan?.LocalSummary);
+                var preferExisting = !create.Flat && (create.PreferExistingFolders
+                    ?? (liveScan?.HasExistingCategories == true || !string.IsNullOrWhiteSpace(aiDesc)));
                 var standard = string.IsNullOrWhiteSpace(create.Standard) ? Standards.FileType : create.Standard;
                 List<Rule> rules;
                 if (create.Rules is { Count: > 0 })
@@ -359,6 +412,11 @@ public sealed class AgentServer
                     standard = Standards.Combined;
                     rules = [.. template.Select(rule => rule.Clone())];
                 }
+                else if (preferExisting)
+                {
+                    // 优先采用用户已有分类目录或自然语言描述时，不强行灌入“文档/图片”预设规则
+                    rules = [];
+                }
                 else
                 {
                     rules = ManagedRules.Preset(standard);
@@ -366,7 +424,6 @@ public sealed class AgentServer
                 var accept = string.IsNullOrWhiteSpace(create.Accept) ? null : create.Accept.Trim();
                 if (accept is not null && accept is not ("*" or "全部"))
                     RuleMatcher.Parse(accept);
-                var aiDesc = string.IsNullOrWhiteSpace(create.AiDescription) ? null : create.AiDescription.Trim();
                 registry.Save(new Profile
                 {
                     Id = string.IsNullOrWhiteSpace(create.Id) ? Guid.NewGuid().ToString("N")[..12] : create.Id,
@@ -378,6 +435,9 @@ public sealed class AgentServer
                     Hosting = string.IsNullOrWhiteSpace(create.Hosting) ? "index_only" : create.Hosting,
                     Accept = accept,
                     AiDescription = aiDesc,
+                    FolderSummary = folderSummary,
+                    KnownSubfolders = knownSubfolders,
+                    PreferExistingFolders = preferExisting,
                     Flat = create.Flat,
                 });
                 automation?.Reload();
@@ -450,6 +510,12 @@ public sealed class AgentServer
                 Hosting = profile.Hosting ?? "index_only",
                 Accept = profile.Accept,
                 AiDescription = profile.AiDescription,
+                FolderSummary = profile.FolderSummary,
+                PreferExistingFolders = profile.EffectivePreferExistingFolders,
+                KnownSubfolders = [.. (profile.KnownSubfolders ?? []).Select(s => new FolderCategoryDto
+                {
+                    Name = s.Name, FileCount = s.FileCount, SampleFiles = s.SampleFiles, DominantTypes = s.DominantTypes, Summary = s.Summary,
+                })],
                 Flat = profile.Flat,
                 Rules = profile.Rules.Count,
                 RuleItems = [.. profile.Rules.Select(r => new RuleDto { Name = r.Name, Match = r.Match })],
@@ -462,7 +528,7 @@ public sealed class AgentServer
             {
                 if (automation is null)
                     throw new GuixuException("后台服务没有启用分流规则。");
-                return automation.PlanDropClassify(args.Paths ?? []);
+                return automation.PlanDropClassify(args.Paths ?? [], forDirectAuto: string.Equals(args.Mode, "direct_auto", StringComparison.OrdinalIgnoreCase));
             }
             if (args.Kind == "in_place")
             {
@@ -476,6 +542,8 @@ public sealed class AgentServer
             {
                 profile = registry?.Profiles.FirstOrDefault(item => item.Id == args.ProfileId)
                     ?? throw new GuixuException("找不到指定的托管库。");
+                if (profile.Flat || profile.EffectivePreferExistingFolders || !string.IsNullOrWhiteSpace(profile.AiDescription))
+                    return BuildSmartLibraryPlan(profile, sources, args.Recursive, args.Extensions ?? "", args.PreserveTree);
             }
             else
             {
@@ -507,6 +575,109 @@ public sealed class AgentServer
                 profile = new Profile { Id = "adhoc", Name = Path.GetFileName(destination.TrimEnd('\\')), Path = destination, Standard = standard, Rules = rules, Fallback = "其他" };
             }
             return ManagedRules.ImportPlan(profile, sources, args.Recursive, args.Extensions ?? "", args.PreserveTree);
+        }
+
+        OrganizePlan BuildSmartLibraryPlan(Profile profile, IReadOnlyList<string> sources, bool recursive, string extensions, bool preserveTree)
+        {
+            var root = Paths.Resolve(profile.Path, strict: true);
+            if (!Directory.Exists(root))
+                throw new GuixuException("托管目标不是文件夹。");
+            var allowed = ManagedRules.SplitTerms(extensions).Select(t => t.TrimStart('.')).ToHashSet();
+            var skipped = new List<SkippedItem>();
+            var candidates = new List<(string FilePath, string? Origin)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void CollectDir(string dir, string originRoot)
+            {
+                foreach (var entry in Directory.EnumerateFiles(dir))
+                {
+                    if (seen.Add(entry))
+                        candidates.Add((entry, originRoot));
+                }
+                if (recursive)
+                {
+                    foreach (var child in Directory.EnumerateDirectories(dir))
+                    {
+                        if (Path.GetFileName(child).StartsWith('.') || Files.IsLink(child))
+                            skipped.Add(new SkippedItem { Source = child, Reason = "隐藏目录或目录链接，未递归" });
+                        else
+                            CollectDir(child, originRoot);
+                    }
+                }
+            }
+
+            foreach (var raw in sources)
+            {
+                var full = Path.GetFullPath(raw);
+                if (Files.IsLink(full))
+                {
+                    skipped.Add(new SkippedItem { Source = full, Reason = "文件或目录链接，未处理" });
+                    continue;
+                }
+                if (!Files.Exists(full))
+                    throw new GuixuException($"路径不存在：{full}");
+                if (Directory.Exists(full))
+                {
+                    var origin = Paths.Resolve(full, strict: true);
+                    if (Paths.IsRelativeTo(origin, root) || Paths.IsRelativeTo(root, origin))
+                        throw new GuixuException("批量迁移的来源和目标不能相同或互相包含。请使用原位整理或选择独立文件夹。");
+                    CollectDir(origin, origin);
+                }
+                else if (seen.Add(full))
+                {
+                    candidates.Add((full, null));
+                }
+            }
+
+            var valid = new List<(string Source, string? Origin)>();
+            foreach (var (cand, origin) in candidates.OrderBy(c => c.FilePath, StringComparer.OrdinalIgnoreCase))
+            {
+                var skipReason = Files.SkipReason(cand, allowed);
+                if (skipReason.Length > 0)
+                {
+                    skipped.Add(new SkippedItem { Source = cand, Reason = skipReason });
+                    continue;
+                }
+                valid.Add((Paths.Resolve(cand, strict: true), origin));
+            }
+
+            var settings = automation?.SettingsStore.Load() ?? new AutomationSettings();
+            var decisions = DispatchPlanner.EvaluateForProfileBatch([.. valid.Select(v => v.Source)], profile, settings, "auto", automation?.Ai);
+            var rows = new List<PlanRow>();
+            var reserved = new HashSet<string>();
+            foreach (var (source, origin) in valid)
+            {
+                var d = decisions[source];
+                if (d.Action is "stay" or "needs_user")
+                {
+                    skipped.Add(new SkippedItem { Source = source, Reason = d.Reason });
+                    continue;
+                }
+                var sourceDir = Path.GetDirectoryName(source)!;
+                var destDir = d.TargetDirectory;
+                if (preserveTree && origin is not null && !Paths.Same(origin, sourceDir))
+                    destDir = Path.Combine(destDir, Path.GetRelativePath(origin, sourceDir));
+                var name = Path.GetFileName(source);
+                Paths.Validate(root, Path.Combine(destDir, name));
+                if (Paths.Same(sourceDir, destDir))
+                {
+                    skipped.Add(new SkippedItem { Source = source, Reason = "文件已在正确分类目录中" });
+                    continue;
+                }
+                var target = Files.FreeTarget(destDir, name, reserved, out var renamed);
+                var sig = Files.Signature(source);
+                rows.Add(new PlanRow
+                {
+                    Source = source,
+                    SourceRoot = origin ?? sourceDir,
+                    Target = target,
+                    Signature = sig,
+                    Size = sig[0],
+                    Reason = d.Reason,
+                    Conflict = renamed ? "重名，已编号" : "无",
+                });
+            }
+            return new OrganizePlan { Root = root, Rows = rows, SkippedItems = skipped };
         }
     }
 
@@ -553,6 +724,7 @@ public sealed class AgentServer
                     nextAi.Enabled = aiDto.Enabled;
                     nextAi.Strategy = aiDto.Strategy == "ai_first" ? "ai_first" : "hybrid";
                     nextAi.Provider = string.IsNullOrWhiteSpace(aiDto.Provider) ? "deepseek" : aiDto.Provider.Trim();
+                    nextAi.ApiFormat = AiRouter.ResolveApiFormat(aiDto.ApiFormat, aiDto.BaseUrl);
                     nextAi.BaseUrl = (aiDto.BaseUrl ?? "").Trim();
                     nextAi.Model = (aiDto.Model ?? "").Trim();
                     nextAi.ReadSnippet = aiDto.ReadSnippet;
@@ -689,7 +861,7 @@ public sealed class AgentServer
                     {
                         Source = r.Source, MatchedRule = r.MatchedRule, TargetLabel = r.TargetLabel,
                         TargetPath = r.TargetPath, Action = r.Action, DelayMinutes = r.DelayMinutes, Reason = r.Reason,
-                        ByAi = r.ByAi, Confidence = r.Confidence,
+                        ByAi = r.ByAi, Confidence = r.Confidence, NeedsUserInput = r.NeedsUserInput, Snippet = r.PreReadSnippet,
                     })],
                 }, IpcJson.Default.SimulateReply));
             case AutomationMethods.TestAi:
@@ -698,6 +870,7 @@ public sealed class AgentServer
                 var probeConfig = new AiDispatchConfig
                 {
                     Enabled = true,
+                    ApiFormat = string.IsNullOrWhiteSpace(testReq.ApiFormat) ? savedAi.ApiFormat : AiRouter.NormalizeApiFormat(testReq.ApiFormat),
                     BaseUrl = string.IsNullOrWhiteSpace(testReq.BaseUrl) ? savedAi.BaseUrl : testReq.BaseUrl.Trim(),
                     Model = string.IsNullOrWhiteSpace(testReq.Model) ? savedAi.Model : testReq.Model.Trim(),
                     ApiKeyProtected = savedAi.ApiKeyProtected,
@@ -768,6 +941,7 @@ public sealed class AgentServer
                         Enabled = settings.Ai.Enabled,
                         Strategy = settings.Ai.Strategy,
                         Provider = settings.Ai.Provider,
+                        ApiFormat = AiRouter.ResolveApiFormat(settings.Ai.ApiFormat, settings.Ai.BaseUrl),
                         BaseUrl = settings.Ai.BaseUrl,
                         Model = settings.Ai.Model,
                         HasApiKey = settings.Ai.HasApiKey,
@@ -776,6 +950,8 @@ public sealed class AgentServer
                         ConfidenceThreshold = settings.Ai.ConfidenceThreshold,
                         TimeoutSeconds = settings.Ai.TimeoutSeconds,
                         LastError = automation.Ai.LastError,
+                        Ready = AiRouter.IsReady(settings.Ai, out var aiNotReady),
+                        NotReadyReason = aiNotReady,
                     },
                 },
                 PendingSuggestions = automation.Suggestions.PendingCount(),
@@ -897,6 +1073,7 @@ public sealed class AgentServer
                     Id = i.Id, Source = i.SourcePath, Origin = i.Origin, LibraryId = i.LibraryId,
                     TargetLabel = i.TargetLabel, TargetRoot = i.TargetRoot, TargetPath = i.TargetPath,
                     Size = i.Size, Reason = i.Reason, Created = i.CreatedUnix,
+                    NeedsTarget = i.NeedsTarget, Snippet = i.Snippet,
                 })],
                 Habit = habit is null ? null : new HabitHintDto
                 {

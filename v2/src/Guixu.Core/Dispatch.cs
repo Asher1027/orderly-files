@@ -231,7 +231,9 @@ public sealed record SimulationRow(
     int DelayMinutes,
     string Reason,
     bool ByAi = false,
-    double? Confidence = null);
+    double? Confidence = null,
+    bool NeedsUserInput = false,
+    string? PreReadSnippet = null);
 
 /// <summary>分流与试运行规划器：不改动磁盘。</summary>
 public static class DispatchPlanner
@@ -245,12 +247,155 @@ public static class DispatchPlanner
         int DelayMinutes,
         string Reason,
         bool ByAi = false,
-        double? Confidence = null);
+        double? Confidence = null,
+        bool NeedsUserInput = false,
+        string? PreReadSnippet = null);
+
+    private static readonly HashSet<string> GenericCategoryNames =
+        new(FileGroups.Groups.Select(g => g.Name).Append("其他"), StringComparer.OrdinalIgnoreCase);
+
+    private static bool TryValidateTargetPath(string root, string dir, string fileName)
+    {
+        try
+        {
+            Paths.Validate(root, Path.Combine(dir, fileName));
+            return true;
+        }
+        catch (Exception ex) when (Errors.IsExpected(ex))
+        {
+            return false;
+        }
+    }
+
+    private static string? MaybePreRead(string filePath, AutomationSettings settings) =>
+        (settings.Ai?.ReadSnippet ?? true) ? FilePreReader.Read(filePath) : null;
+
+    /// <summary>
+    /// 在目标托管库内决定子目录：优先采用 AI 指定的已有子目录 → 本地自然语言/已有目录匹配 → 显式非泛化规则 → 次要预设兜底；
+    /// 当文件夹已有用户分类目录且启用优先已有目录时，拒绝 AI 幻觉返回的泛化名（文档/图片/其他），不确定则标记 uncertain=true 交用户处理。
+    /// </summary>
+    internal static (string TargetDirectory, string? Detail, bool Uncertain, bool NeedsNewFolderConfirm) ResolveSubfolderInProfile(
+        string filePath,
+        Profile profile,
+        string? aiSubfolder,
+        string? preReadSnippet,
+        FolderStructureSnapshot? cachedSnapshot = null)
+    {
+        var targetRoot = Paths.Resolve(profile.Path);
+        if (profile.Flat)
+            return (targetRoot, null, false, false);
+
+        var fileName = Path.GetFileName(filePath);
+        var snap = cachedSnapshot ?? FolderStructureScanner.Scan(targetRoot, existingSummaries: profile.KnownSubfolders);
+
+        // 1. AI 已明确选定子目录：优先对齐磁盘上已有的同名目录，防止幻觉退回“文档/图片/其他”
+        if (!string.IsNullOrWhiteSpace(aiSubfolder))
+        {
+            var matchedExisting = snap.Subfolders.FirstOrDefault(s => string.Equals(s.Name, aiSubfolder, StringComparison.OrdinalIgnoreCase));
+            if (matchedExisting is not null)
+            {
+                var dir = Path.Combine(targetRoot, matchedExisting.Name);
+                if (!TryValidateTargetPath(targetRoot, dir, fileName))
+                    return (targetRoot, "目标子目录路径校验未通过（可能为链接或受限路径）", true, false);
+                return (dir, $"已有目录「{matchedExisting.Name}」", false, false);
+            }
+            if (profile.EffectivePreferExistingFolders && snap.HasExistingCategories)
+            {
+                if (GenericCategoryNames.Contains(aiSubfolder) || string.Equals(aiSubfolder, profile.Fallback, StringComparison.OrdinalIgnoreCase))
+                    return (targetRoot, $"AI 建议的「{aiSubfolder}」不在已有分类目录中，已拦截交你补充处理", true, false);
+                var proposedDir = Path.Combine(targetRoot, aiSubfolder);
+                if (!TryValidateTargetPath(targetRoot, proposedDir, fileName))
+                    return (targetRoot, "AI 建议的新子目录路径校验未通过", true, false);
+                return (proposedDir, $"建议新建子目录「{aiSubfolder}」（待确认）", false, true);
+            }
+            var rawDir = Path.Combine(targetRoot, aiSubfolder);
+            if (!TryValidateTargetPath(targetRoot, rawDir, fileName))
+                return (targetRoot, "目标子目录路径校验未通过", true, false);
+            return (rawDir, aiSubfolder, false, false);
+        }
+
+        // 2. 优先匹配用户已有的分类子目录（结合自然语言描述与文件预读内容）
+        if (profile.EffectivePreferExistingFolders && snap.HasExistingCategories)
+        {
+            var localMatch = LocalSmartClassifier.ClassifyIntoExistingFolders(filePath, profile, snap, preReadSnippet);
+            if (localMatch is not null)
+            {
+                var dir = Path.Combine(targetRoot, localMatch.Subfolder);
+                if (!TryValidateTargetPath(targetRoot, dir, fileName))
+                    return (targetRoot, "匹配到的已有子目录路径校验未通过", true, false);
+                return (dir, localMatch.Reason, false, false);
+            }
+
+            // 次要检查：仅允许显式自定义规则（非默认“文档/图片”类型规则且非回退到 Fallback）
+            if (profile.Rules.Count > 0 && profile.Standard != Standards.FileType)
+            {
+                var (sub, why) = ManagedRules.Classify(filePath, profile);
+                if (!string.Equals(sub, profile.Fallback, StringComparison.OrdinalIgnoreCase))
+                {
+                    var dir = Path.Combine(targetRoot, sub);
+                    if (!TryValidateTargetPath(targetRoot, dir, fileName))
+                        return (targetRoot, "规则目标子目录路径校验未通过", true, false);
+                    return (dir, why, false, false);
+                }
+            }
+
+            // 无确定结果：不要硬塞进泛化“文档/图片/其他”，交由用户补充处理
+            return (targetRoot, "未在已有分类目录中找到确定匹配", true, false);
+        }
+
+        // 3. 若用户写了自然语言描述且没有设置显式规则，不要盲目落入“其他”，交由用户补充处理
+        if (profile.Rules.Count == 0 && !string.IsNullOrWhiteSpace(profile.AiDescription))
+            return (targetRoot, "根据自然语言描述未找到确定分类", true, false);
+
+        // 4. 次要兜底：原有托管库规则
+        var (fallbackSub, fallbackWhy) = ManagedRules.Classify(filePath, profile);
+        var fallbackDir = Path.Combine(targetRoot, fallbackSub);
+        if (!TryValidateTargetPath(targetRoot, fallbackDir, fileName))
+            return (targetRoot, "默认分类目录路径校验未通过", true, false);
+        return (fallbackDir, fallbackWhy, false, false);
+    }
+
+    private static bool IsCatchAllAccept(string? accept) =>
+        (accept ?? "").Trim() is "*" or "全部";
+
+    private static bool IsBroadTypeAccept(string? accept)
+    {
+        var trimmed = (accept ?? "").Trim();
+        if (trimmed.Length == 0 || IsCatchAllAccept(trimmed))
+            return false;
+        var clauses = trimmed.Split([';', '；', '&', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (clauses.Length == 0)
+            return false;
+        foreach (var clause in clauses)
+        {
+            var eq = clause.IndexOf('=');
+            if (eq <= 0)
+                return false;
+            var key = clause[..eq].Trim();
+            if (!key.Equals("类型", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
 
     public static Decision Evaluate(string filePath, AutomationSettings settings, IReadOnlyList<Profile> profiles, DateTimeOffset? now = null)
+        => EvaluateCore(filePath, settings, profiles, now, includeCatchAllAccept: true);
+
+    private static Decision EvaluateCore(
+        string filePath,
+        AutomationSettings settings,
+        IReadOnlyList<Profile> profiles,
+        DateTimeOffset? now,
+        bool includeCatchAllAccept,
+        Func<Profile, FolderStructureSnapshot>? getSnapshot = null,
+        bool allowBroadTypeAccept = true)
     {
         var sourceDir = Path.GetDirectoryName(Path.GetFullPath(filePath))!;
-        var hasCustomTargetAccept = profiles.Any(p => Directory.Exists(p.Path) && (!string.IsNullOrWhiteSpace(p.Accept) || settings.Ai.Enabled));
+        var hasCustomTargetIntent = profiles.Any(p => Directory.Exists(p.Path) && (
+            !string.IsNullOrWhiteSpace(p.Accept)
+            || !string.IsNullOrWhiteSpace(p.AiDescription)
+            || (!p.Flat && p.EffectivePreferExistingFolders)
+            || settings.Ai.Enabled));
 
         Decision? TryRule(DispatchRule rule)
         {
@@ -271,9 +416,16 @@ public static class DispatchPlanner
                 }
                 else
                 {
-                    var (sub, why) = ManagedRules.Classify(filePath, library);
-                    targetDir = Path.Combine(targetRoot, sub);
-                    subReason = $"{rule.Name}（{rule.Condition}）→ {library.Name} › {sub}（{why}）";
+                    var preRead = MaybePreRead(filePath, settings);
+                    var (resolvedDir, detail, uncertain, _) = ResolveSubfolderInProfile(filePath, library, null, preRead, getSnapshot?.Invoke(library));
+                    if (uncertain)
+                    {
+                        return new Decision(rule, library, targetRoot, targetRoot, "needs_user", 0,
+                            $"{rule.Name} → {library.Name}：{detail}，请补充指定子目录", NeedsUserInput: true, PreReadSnippet: TrimSnippet(preRead));
+                    }
+                    targetDir = resolvedDir;
+                    var sub = Path.GetRelativePath(targetRoot, resolvedDir);
+                    subReason = $"{rule.Name}（{rule.Condition}）→ {library.Name} › {sub}（{detail}）";
                 }
             }
             else
@@ -294,15 +446,27 @@ public static class DispatchPlanner
                 return matched;
         }
 
-        // 2. 用户设定的“目标文件夹”自动接收条件（先匹配具体条件，最后匹配“* / 全部”兜底目标）
+        // 2. 用户设定的“目标文件夹”自动接收条件（具体条件优先；宽泛 类型= 次之；* / 全部 兜底最后）
         var orderedProfiles = profiles
             .Where(p => !string.IsNullOrWhiteSpace(p.Accept) && Directory.Exists(p.Path))
-            .OrderBy(p => p.Accept!.Trim() is "*" or "全部" ? 1 : 0);
+            .Where(p => includeCatchAllAccept || !IsCatchAllAccept(p.Accept))
+            .Where(p => allowBroadTypeAccept || (!IsBroadTypeAccept(p.Accept) && !IsCatchAllAccept(p.Accept)))
+            .OrderBy(p => IsCatchAllAccept(p.Accept) ? 2 : IsBroadTypeAccept(p.Accept) ? 1 : 0)
+            .ToList();
+        var matchingBroadProfiles = allowBroadTypeAccept
+            ? orderedProfiles.Where(p => IsBroadTypeAccept(p.Accept) && RuleMatcher.Matches(filePath, p.Accept!.Trim(), now)).ToList()
+            : [];
+        var hasNaturalDesc = profiles.Any(p => Directory.Exists(p.Path) && !string.IsNullOrWhiteSpace(p.AiDescription));
         foreach (var profile in orderedProfiles)
         {
             var accept = profile.Accept!.Trim();
-            var matches = accept is "*" or "全部" || RuleMatcher.Matches(filePath, accept, now);
+            var isCatchAll = IsCatchAllAccept(accept);
+            var isBroad = IsBroadTypeAccept(accept);
+            var matches = isCatchAll || RuleMatcher.Matches(filePath, accept, now);
             if (!matches)
+                continue;
+            // 若多个自然语言托管目录同时匹配同一宽泛类型条件（如都写了 类型=文档），禁止按先后顺序盲选第一个；不影响 * 兜底
+            if (isBroad && !isCatchAll && hasNaturalDesc && matchingBroadProfiles.Count > 1)
                 continue;
             var targetRoot = Paths.Resolve(profile.Path);
             string targetDir, reason;
@@ -313,9 +477,17 @@ public static class DispatchPlanner
             }
             else
             {
-                var (sub, why) = ManagedRules.Classify(filePath, profile);
-                targetDir = Path.Combine(targetRoot, sub);
-                reason = $"目标文件夹「{profile.Name}」› {sub}（{why}）";
+                var preRead = MaybePreRead(filePath, settings);
+                var (resolvedDir, detail, uncertain, _) = ResolveSubfolderInProfile(filePath, profile, null, preRead, getSnapshot?.Invoke(profile));
+                if (uncertain)
+                {
+                    var synthUncertain = new DispatchRule { Id = "target-" + profile.Id, Name = profile.Name, Condition = accept, TargetLibraryId = profile.Id, Action = "suggest", Enabled = true };
+                    return new Decision(synthUncertain, profile, targetRoot, targetRoot, "needs_user", 0,
+                        $"目标文件夹「{profile.Name}」：{detail}，请补充指定子目录", NeedsUserInput: true, PreReadSnippet: TrimSnippet(preRead));
+                }
+                targetDir = resolvedDir;
+                var sub = Path.GetRelativePath(targetRoot, resolvedDir);
+                reason = $"目标文件夹「{profile.Name}」› {sub}（{detail}）";
             }
             var action = settings.DownloadMode == "suggest" ? "suggest" : "auto";
             var syntheticRule = new DispatchRule
@@ -330,8 +502,8 @@ public static class DispatchPlanner
             return new Decision(syntheticRule, profile, targetRoot, targetDir, action, 0, reason);
         }
 
-        // 3. 若用户未配置任何自定义目标文件夹接收条件，沿用默认预设分流规则
-        if (!hasCustomTargetAccept)
+        // 3. 若用户未配置任何自定义目标/自然语言描述/AI，沿用默认预设分流规则（次要兜底）
+        if (!hasCustomTargetIntent)
         {
             var fallbackRules = settings.DispatchRules.Count > 0 ? settings.DispatchRules : AutomationSettings.DefaultRules(profiles);
             foreach (var rule in fallbackRules)
@@ -345,7 +517,8 @@ public static class DispatchPlanner
     }
 
     /// <summary>
-    /// 批量分流评估：支持 hybrid（规则先秒分，未命中交 AI 批量分析）和 ai_first（AI 优先分析，未命中或失败回退规则）。
+    /// 批量分流评估：支持 ai_first（默认，优先读取自然语言描述、已有子目录与文件预读）与 hybrid；
+    /// 兜底规则“*”永远在自然语言与 AI 之后生效；没有确定结果时返回 needs_user 交由用户补充处理。
     /// </summary>
     public static Dictionary<string, Decision> EvaluateBatch(
         IReadOnlyList<string> filePaths,
@@ -362,6 +535,37 @@ public static class DispatchPlanner
         var aiConfig = settings.Ai ?? new AiDispatchConfig();
         var aiReady = aiRouter is not null && AiRouter.IsReady(aiConfig, out _);
         var aiFirst = aiReady && string.Equals(aiConfig.Strategy, "ai_first", StringComparison.OrdinalIgnoreCase);
+        var hasNaturalLanguageProfiles = profiles.Any(p => Directory.Exists(p.Path) && (
+            !string.IsNullOrWhiteSpace(p.AiDescription)
+            || (!p.Flat && p.EffectivePreferExistingFolders)));
+        var hasCatchAllProfile = profiles.Any(p => Directory.Exists(p.Path) && p.Accept?.Trim() is "*" or "全部");
+
+        var snapshotCache = new Dictionary<string, FolderStructureSnapshot>(StringComparer.OrdinalIgnoreCase);
+        FolderStructureSnapshot GetSnap(Profile p)
+        {
+            if (!snapshotCache.TryGetValue(p.Id, out var snap))
+            {
+                snap = FolderStructureScanner.Scan(p.Path, existingSummaries: p.KnownSubfolders);
+                snapshotCache[p.Id] = snap;
+            }
+            return snap;
+        }
+
+        Decision ToNeedsUser(string filePath, Profile? lib, string reason, bool byAi, double? conf, string? snippet)
+        {
+            var srcDir = Path.GetDirectoryName(Path.GetFullPath(filePath))!;
+            var root = lib is not null ? Paths.Resolve(lib.Path) : srcDir;
+            var displaySnippet = snippet ?? ((settings.Ai?.ReadSnippet ?? true) ? FilePreReader.ReadPreviewTag(filePath) : null);
+            return new Decision(null, lib, root, root, "needs_user", 0, reason, ByAi: byAi, Confidence: conf, NeedsUserInput: true, PreReadSnippet: displaySnippet);
+        }
+
+        Decision? TryCatchAll(string filePath)
+        {
+            if (!hasCatchAllProfile)
+                return null;
+            var d = EvaluateCore(filePath, settings, profiles, now, includeCatchAllAccept: true, getSnapshot: GetSnap);
+            return d.Action == "stay" ? null : d;
+        }
 
         Decision? ToAiDecision(string filePath, AiFileDecision ai)
         {
@@ -371,19 +575,12 @@ public static class DispatchPlanner
             if (profile is null)
                 return null;
             var targetRoot = Paths.Resolve(profile.Path);
-            string targetDir;
-            if (profile.Flat)
-            {
-                targetDir = targetRoot;
-            }
-            else
-            {
-                var (sub, _) = ManagedRules.Classify(filePath, profile);
-                targetDir = Path.Combine(targetRoot, sub);
-            }
+            var (targetDir, detail, uncertain, needsConfirmNew) = ResolveSubfolderInProfile(filePath, profile, ai.TargetSubfolder, ai.PreReadSnippet, profile.Flat ? null : GetSnap(profile));
             var threshold = Math.Clamp(aiConfig.ConfidenceThreshold, 0.35, 0.99);
             var pct = (int)Math.Round(ai.Confidence * 100);
-            var action = settings.DownloadMode == "suggest" || ai.Confidence < threshold ? "suggest" : "auto";
+            if (uncertain)
+                return ToNeedsUser(filePath, profile, $"AI（{pct}%）：{detail ?? ai.Reason}（请补充处理）", true, ai.Confidence, ai.PreReadSnippet);
+            var action = settings.DownloadMode == "suggest" || ai.Confidence < threshold || needsConfirmNew ? "suggest" : "auto";
             var syntheticRule = new DispatchRule
             {
                 Id = "ai-" + profile.Id,
@@ -393,8 +590,8 @@ public static class DispatchPlanner
                 Action = action,
                 Enabled = true,
             };
-            var reason = $"AI（{pct}%）：{ai.Reason}";
-            return new Decision(syntheticRule, profile, targetRoot, targetDir, action, 0, reason, ByAi: true, Confidence: ai.Confidence);
+            var reason = needsConfirmNew ? $"AI（{pct}%）：{ai.Reason}（{detail}）" : $"AI（{pct}%）：{ai.Reason}";
+            return new Decision(syntheticRule, profile, targetRoot, targetDir, action, 0, reason, ByAi: true, Confidence: ai.Confidence, PreReadSnippet: ai.PreReadSnippet);
         }
 
         if (aiFirst)
@@ -402,24 +599,66 @@ public static class DispatchPlanner
             var aiMap = aiRouter!.ClassifyBatch(filePaths, profiles, aiConfig, bypassCache: bypassAiCache);
             foreach (var filePath in filePaths)
             {
-                if (aiMap.TryGetValue(filePath, out var aiRes) && ToAiDecision(filePath, aiRes) is { } aiDecision)
+                if (aiMap.TryGetValue(filePath, out var aiRes))
                 {
-                    results[filePath] = aiDecision;
+                    if (ToAiDecision(filePath, aiRes) is { } aiDecision)
+                    {
+                        results[filePath] = aiDecision;
+                        continue;
+                    }
+                    // AI 已明确返回 stay/低置信度（或触发图片未视觉识别防盲猜保护）：仅允许非宽泛精确规则，严禁被次要“类型=文档/图片”劫持
+                    var strictFallback = EvaluateCore(filePath, settings, profiles, now,
+                        includeCatchAllAccept: false, getSnapshot: GetSnap, allowBroadTypeAccept: false);
+                    if (strictFallback.Action != "stay")
+                    {
+                        results[filePath] = strictFallback;
+                        continue;
+                    }
+                    var aiReason = !string.IsNullOrWhiteSpace(aiRes.Reason)
+                        ? $"AI 分析：{aiRes.Reason}（待你补充去向）"
+                        : "AI 无法确定分类去向，请补充处理";
+                    results[filePath] = ToNeedsUser(filePath, null, aiReason, true, aiRes.Confidence, aiRes.PreReadSnippet);
                     continue;
                 }
-                var fallback = Evaluate(filePath, settings, profiles, now);
-                if (fallback.Action == "stay" && aiMap.TryGetValue(filePath, out var stayAi) && !string.IsNullOrWhiteSpace(stayAi.Reason))
-                    fallback = fallback with { Reason = $"AI 分析：{stayAi.Reason}", ByAi = true, Confidence = stayAi.Confidence };
-                results[filePath] = fallback;
+
+                // AI 本批未返回结果（网络/超时降级）：先用自然语言描述与已有子目录本地匹配，再考虑精确规则
+                var preRead = MaybePreRead(filePath, settings);
+                var isBlindGenericImage = FilePreReader.IsVisionImageFile(filePath)
+                    && FilePreReader.IsGenericImageFileName(Path.GetFileName(filePath));
+                if (!isBlindGenericImage
+                    && hasNaturalLanguageProfiles
+                    && LocalSmartClassifier.ClassifyTargetLibrary(filePath, profiles, preRead, getSnapshot: GetSnap) is { Confidence: >= 0.50 } localHit)
+                {
+                    var targetRoot = Paths.Resolve(localHit.Profile.Path);
+                    var (resolvedDir, detail, uncertain, _) = ResolveSubfolderInProfile(filePath, localHit.Profile, localHit.Subfolder, preRead, localHit.Profile.Flat ? null : GetSnap(localHit.Profile));
+                    if (uncertain)
+                    {
+                        results[filePath] = ToNeedsUser(filePath, localHit.Profile, $"自然语言匹配「{localHit.Profile.Name}」：{detail}，请补充指定子目录", false, localHit.Confidence, TrimSnippet(preRead));
+                        continue;
+                    }
+                    var localAction = settings.DownloadMode == "suggest" || localHit.Confidence < 0.72 ? "suggest" : "auto";
+                    var localRule = new DispatchRule { Id = "nl-" + localHit.Profile.Id, Name = $"描述匹配 → {localHit.Profile.Name}", Condition = "自然语言描述", TargetLibraryId = localHit.Profile.Id, Action = localAction, Enabled = true };
+                    results[filePath] = new Decision(localRule, localHit.Profile, targetRoot, resolvedDir, localAction, 0, $"{localHit.Reason}（{detail}）", PreReadSnippet: TrimSnippet(preRead));
+                    continue;
+                }
+
+                var fallback = EvaluateCore(filePath, settings, profiles, now,
+                    includeCatchAllAccept: !hasNaturalLanguageProfiles,
+                    getSnapshot: GetSnap,
+                    allowBroadTypeAccept: !hasNaturalLanguageProfiles);
+                if (fallback.Action == "stay")
+                    results[filePath] = ToNeedsUser(filePath, null, "AI 暂未返回结果且无法确定分类去向，请补充处理", false, null, TrimSnippet(preRead));
+                else
+                    results[filePath] = fallback;
             }
             return results;
         }
 
-        // hybrid（默认）：精确规则先秒分，未命中的文件一次性打包交由 AI 分析
+        // hybrid：先匹配显式非兜底规则，兜底“*”延后到自然语言/AI 之后，避免抢跑
         var unmatched = new List<string>();
         foreach (var filePath in filePaths)
         {
-            var d = Evaluate(filePath, settings, profiles, now);
+            var d = EvaluateCore(filePath, settings, profiles, now, includeCatchAllAccept: !(aiReady || hasNaturalLanguageProfiles), getSnapshot: GetSnap);
             results[filePath] = d;
             if (d.Action == "stay")
                 unmatched.Add(filePath);
@@ -430,16 +669,187 @@ public static class DispatchPlanner
             var aiMap = aiRouter!.ClassifyBatch(unmatched, profiles, aiConfig, bypassCache: bypassAiCache);
             foreach (var filePath in unmatched)
             {
-                if (!aiMap.TryGetValue(filePath, out var aiRes))
-                    continue;
-                if (ToAiDecision(filePath, aiRes) is { } aiDecision)
+                if (aiMap.TryGetValue(filePath, out var aiRes) && ToAiDecision(filePath, aiRes) is { } aiDecision)
+                {
                     results[filePath] = aiDecision;
-                else if (!string.IsNullOrWhiteSpace(aiRes.Reason))
-                    results[filePath] = results[filePath] with { Reason = $"AI 分析：{aiRes.Reason}", ByAi = true, Confidence = aiRes.Confidence };
+                    continue;
+                }
+                if (TryCatchAll(filePath) is { } catchAllHit)
+                {
+                    results[filePath] = catchAllHit;
+                    continue;
+                }
+                if (aiMap.TryGetValue(filePath, out var stayAi))
+                {
+                    var why = string.IsNullOrWhiteSpace(stayAi.Reason) ? "AI 未能确定去向，请补充处理" : $"AI 分析：{stayAi.Reason}（待你补充去向）";
+                    results[filePath] = ToNeedsUser(filePath, null, why, true, stayAi.Confidence, stayAi.PreReadSnippet);
+                }
+                else
+                {
+                    results[filePath] = ToNeedsUser(filePath, null, "AI 暂未返回确定结果，请补充处理", true, null, null);
+                }
+            }
+        }
+        else if (unmatched.Count > 0 && hasNaturalLanguageProfiles)
+        {
+            // AI 未启用时，依然优先读取文件夹自然语言描述与文件预读内容，无确定结果再尝试兜底或交由用户补充处理
+            foreach (var filePath in unmatched)
+            {
+                var preRead = MaybePreRead(filePath, settings);
+                var snippetTag = TrimSnippet(preRead);
+                var local = LocalSmartClassifier.ClassifyTargetLibrary(filePath, profiles, preRead, GetSnap);
+                if (local is not null)
+                {
+                    var targetRoot = Paths.Resolve(local.Profile.Path);
+                    var (targetDir, _, uncertain, _) = ResolveSubfolderInProfile(filePath, local.Profile, local.Subfolder, preRead, local.Profile.Flat ? null : GetSnap(local.Profile));
+                    if (uncertain)
+                    {
+                        results[filePath] = ToNeedsUser(filePath, local.Profile, $"匹配到「{local.Profile.Name}」，但未确定子目录，请补充处理", false, local.Confidence, snippetTag);
+                        continue;
+                    }
+                    var action = settings.DownloadMode == "suggest" ? "suggest" : "auto";
+                    var synth = new DispatchRule
+                    {
+                        Id = "local-nl-" + local.Profile.Id,
+                        Name = local.Profile.Name,
+                        Condition = "自然语言与目录结构",
+                        TargetLibraryId = local.Profile.Id,
+                        Action = action,
+                        Enabled = true,
+                    };
+                    results[filePath] = new Decision(synth, local.Profile, targetRoot, targetDir, action, 0, local.Reason, ByAi: false, Confidence: local.Confidence, PreReadSnippet: snippetTag);
+                }
+                else if (TryCatchAll(filePath) is { } catchAllHit)
+                {
+                    results[filePath] = catchAllHit;
+                }
+                else
+                {
+                    results[filePath] = ToNeedsUser(filePath, null, "依据自然语言描述与文件预读未找到确定去向，请补充处理", false, null, snippetTag);
+                }
             }
         }
         return results;
     }
+
+    /// <summary>
+    /// 单个被托管文件夹的批量分类（用于单库监控、文件夹托管三档、悬浮球投放托管库与单库整理预览）：
+    /// 优先读取文件夹自然语言描述与已有子目录结构，并预读文件内容；文档/图片规则为次要兜底；不确定结果交用户补充处理。
+    /// </summary>
+    public static Dictionary<string, Decision> EvaluateForProfileBatch(
+        IReadOnlyList<string> filePaths,
+        Profile profile,
+        AutomationSettings settings,
+        string mode,
+        AiRouter? aiRouter = null,
+        bool bypassAiCache = false)
+    {
+        var results = new Dictionary<string, Decision>(StringComparer.OrdinalIgnoreCase);
+        if (filePaths.Count == 0 || !Directory.Exists(profile.Path))
+            return results;
+
+        var targetRoot = Paths.Resolve(profile.Path);
+        var defaultAction = mode == "suggest" ? "suggest" : "auto";
+        if (profile.Flat)
+        {
+            foreach (var fp in filePaths)
+            {
+                var synth = new DispatchRule { Id = "profile-" + profile.Id, Name = profile.Name, TargetLibraryId = profile.Id, Action = defaultAction, Enabled = true };
+                results[fp] = new Decision(synth, profile, targetRoot, targetRoot, defaultAction, 0, $"直接归入「{profile.Name}」");
+            }
+            return results;
+        }
+
+        var snap = FolderStructureScanner.Scan(targetRoot, existingSummaries: profile.KnownSubfolders);
+        var aiConfig = settings.Ai ?? new AiDispatchConfig();
+        var aiReady = aiRouter is not null && AiRouter.IsReady(aiConfig, out _);
+        var useSmartFlow = profile.EffectivePreferExistingFolders || snap.HasExistingCategories || !string.IsNullOrWhiteSpace(profile.AiDescription);
+
+        Dictionary<string, AiFileDecision>? aiMap = null;
+        if (aiReady && useSmartFlow)
+            aiMap = aiRouter!.ClassifyIntoProfileBatch(filePaths, profile, aiConfig, snap, bypassAiCache);
+
+        var threshold = Math.Clamp(aiConfig.ConfidenceThreshold, 0.35, 0.99);
+        foreach (var fp in filePaths)
+        {
+            if (aiMap is not null && aiMap.TryGetValue(fp, out var aiRes))
+            {
+                var pct = (int)Math.Round(aiRes.Confidence * 100);
+                if (!string.Equals(aiRes.TargetLibraryId, AiRouter.StayTarget, StringComparison.OrdinalIgnoreCase)
+                    && aiRes.Confidence >= 0.35
+                    && !string.IsNullOrWhiteSpace(aiRes.TargetSubfolder))
+                {
+                    var (dir, detail, uncertain, needsConfirmNew) = ResolveSubfolderInProfile(fp, profile, aiRes.TargetSubfolder, aiRes.PreReadSnippet, snap);
+                    if (uncertain)
+                    {
+                        results[fp] = new Decision(null, profile, targetRoot, targetRoot, "needs_user", 0,
+                            $"AI（{pct}%）：{detail ?? aiRes.Reason}", ByAi: true, Confidence: aiRes.Confidence, NeedsUserInput: true, PreReadSnippet: aiRes.PreReadSnippet);
+                        continue;
+                    }
+                    var action = mode == "suggest" || aiRes.Confidence < threshold || needsConfirmNew ? "suggest" : "auto";
+                    var synth = new DispatchRule { Id = "ai-" + profile.Id, Name = $"AI → {profile.Name}", TargetLibraryId = profile.Id, Action = action, Enabled = true };
+                    var reason = needsConfirmNew ? $"AI（{pct}%）：{aiRes.Reason}（{detail}）" : $"AI（{pct}%）：{aiRes.Reason}";
+                    results[fp] = new Decision(synth, profile, targetRoot, dir, action, 0, reason, ByAi: true, Confidence: aiRes.Confidence, PreReadSnippet: aiRes.PreReadSnippet);
+                    continue;
+                }
+                // AI 返回 stay 或极低置信度：未经过视觉识别的通用命名图片严禁再回退本地匹配，直接交由用户补充
+                var preReadFallback = MaybePreRead(fp, settings);
+                var blockLocalFallback = !aiRes.VisionUsed
+                    && FilePreReader.IsVisionImageFile(fp)
+                    && FilePreReader.IsGenericImageFileName(Path.GetFileName(fp));
+                var localHit = !blockLocalFallback && snap.HasExistingCategories
+                    ? LocalSmartClassifier.ClassifyIntoExistingFolders(fp, profile, snap, preReadFallback)
+                    : null;
+                if (localHit is not null)
+                {
+                    var dir = Path.Combine(targetRoot, localHit.Subfolder);
+                    if (TryValidateTargetPath(targetRoot, dir, Path.GetFileName(fp)))
+                    {
+                        var synth = new DispatchRule { Id = "local-" + profile.Id, Name = profile.Name, TargetLibraryId = profile.Id, Action = defaultAction, Enabled = true };
+                        results[fp] = new Decision(synth, profile, targetRoot, dir, defaultAction, 0, localHit.Reason, ByAi: false, Confidence: localHit.Confidence, PreReadSnippet: TrimSnippet(preReadFallback));
+                        continue;
+                    }
+                }
+                var why = string.IsNullOrWhiteSpace(aiRes.Reason) ? "未在已有分类目录中找到确定去向，请补充处理" : $"AI 分析：{aiRes.Reason}（待你补充去向）";
+                results[fp] = new Decision(null, profile, targetRoot, targetRoot, "needs_user", 0, why, ByAi: true, Confidence: aiRes.Confidence, NeedsUserInput: true, PreReadSnippet: aiRes.PreReadSnippet ?? TrimSnippet(preReadFallback));
+                continue;
+            }
+
+            if (useSmartFlow)
+            {
+                var preRead = MaybePreRead(fp, settings);
+                var (resolvedDir, detail, uncertain, _) = ResolveSubfolderInProfile(fp, profile, null, preRead, snap);
+                if (uncertain)
+                {
+                    results[fp] = new Decision(null, profile, targetRoot, targetRoot, "needs_user", 0,
+                        $"{detail ?? "无法确定去向"}，请手动指定目录", NeedsUserInput: true, PreReadSnippet: TrimSnippet(preRead));
+                }
+                else
+                {
+                    var synth = new DispatchRule { Id = "profile-" + profile.Id, Name = profile.Name, TargetLibraryId = profile.Id, Action = defaultAction, Enabled = true };
+                    results[fp] = new Decision(synth, profile, targetRoot, resolvedDir, defaultAction, 0, detail ?? "匹配已有分类目录", PreReadSnippet: TrimSnippet(preRead));
+                }
+            }
+            else
+            {
+                var (sub, why) = ManagedRules.Classify(fp, profile);
+                var dir = Path.Combine(targetRoot, sub);
+                if (!TryValidateTargetPath(targetRoot, dir, Path.GetFileName(fp)))
+                {
+                    results[fp] = new Decision(null, profile, targetRoot, targetRoot, "needs_user", 0, "规则目标目录路径校验未通过，请手动指定", NeedsUserInput: true);
+                }
+                else
+                {
+                    var synth = new DispatchRule { Id = "profile-" + profile.Id, Name = profile.Name, TargetLibraryId = profile.Id, Action = defaultAction, Enabled = true };
+                    results[fp] = new Decision(synth, profile, targetRoot, dir, defaultAction, 0, why);
+                }
+            }
+        }
+        return results;
+    }
+
+    private static string? TrimSnippet(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? null : raw.Length <= 140 ? raw : raw[..140] + "…";
 
     /// <summary>对一个文件夹模拟一遍分流规则（含 AI 分析）或某个托管库的规则，返回逐个文件的去向。</summary>
     public static List<SimulationRow> Simulate(
@@ -460,18 +870,17 @@ public static class DispatchPlanner
         var entries = new DirectoryInfo(root).EnumerateFileSystemInfos()
             .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
             .Take(500)
-            .Where(e => !e.Name.StartsWith('.') && Files.Suffix(e.Name).ToLowerInvariant() is not (".tmp" or ".part" or ".crdownload"))
+            .Where(e => !Files.IsIgnoredSystemOrTemp(e.Name))
             .ToList();
 
-        Dictionary<string, Decision>? batchDecisions = null;
-        if (selectedProfile is null)
-        {
-            var candidateFiles = entries
-                .Where(e => (e.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0)
-                .Select(e => e.FullName)
-                .ToList();
-            batchDecisions = EvaluateBatch(candidateFiles, settings, profiles, useAi ? aiRouter : null, now, bypassAiCache: true);
-        }
+        var candidateFiles = entries
+            .Where(e => (e.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0)
+            .Select(e => e.FullName)
+            .ToList();
+
+        Dictionary<string, Decision> batchDecisions = selectedProfile is null
+            ? EvaluateBatch(candidateFiles, settings, profiles, useAi ? aiRouter : null, now, bypassAiCache: true)
+            : EvaluateForProfileBatch(candidateFiles, selectedProfile, settings, selectedProfile.Hosting == "auto" ? "auto" : "suggest", useAi ? aiRouter : null, bypassAiCache: true);
 
         foreach (var entry in entries)
         {
@@ -485,37 +894,28 @@ public static class DispatchPlanner
                 results.Add(new SimulationRow(entry.FullName, "—", "跳过", entry.FullName, "skip", 0, "链接或按需云文件默认跳过"));
                 continue;
             }
-            if (selectedProfile is not null)
+
+            var decision = batchDecisions.TryGetValue(entry.FullName, out var found)
+                ? found
+                : Evaluate(entry.FullName, settings, profiles, now);
+            if (decision.Action == "needs_user")
             {
-                var libRoot = Paths.Resolve(selectedProfile.Path);
-                var (sub, why) = ManagedRules.Classify(entry.FullName, selectedProfile);
-                var dir = selectedProfile.Flat ? libRoot : Path.Combine(libRoot, sub);
-                if (Paths.Same(Path.GetDirectoryName(entry.FullName)!, dir))
-                {
-                    results.Add(new SimulationRow(entry.FullName, selectedProfile.Name, "已在目标中", entry.FullName, "stay", 0, "文件已在正确分类目录中"));
-                    continue;
-                }
-                var target = Files.FreeTarget(dir, entry.Name, reserved, out _);
-                var action = selectedProfile.Hosting == "auto" ? "auto" : "suggest";
-                var label = selectedProfile.Flat ? selectedProfile.Name : $"{selectedProfile.Name} › {sub}";
-                results.Add(new SimulationRow(entry.FullName, selectedProfile.Name, label, target, action, 0, why));
+                var label = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                results.Add(new SimulationRow(entry.FullName, decision.ByAi ? "AI" : "待补充", label, entry.FullName, "needs_user", 0, decision.Reason, decision.ByAi, decision.Confidence, NeedsUserInput: true, PreReadSnippet: decision.PreReadSnippet));
+                continue;
             }
-            else
+            if (decision.Action == "stay" || Paths.Same(Path.GetDirectoryName(entry.FullName)!, decision.TargetDirectory))
             {
-                var decision = batchDecisions!.TryGetValue(entry.FullName, out var found)
-                    ? found
-                    : Evaluate(entry.FullName, settings, profiles, now);
-                if (decision.Action == "stay" || Paths.Same(Path.GetDirectoryName(entry.FullName)!, decision.TargetDirectory))
-                {
-                    results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? (decision.ByAi ? "AI" : "兜底"), "留在原处", entry.FullName, "stay", 0, decision.Reason, decision.ByAi, decision.Confidence));
-                    continue;
-                }
-                var target = Files.FreeTarget(decision.TargetDirectory, entry.Name, reserved, out _);
-                var label = decision.Library is not null
-                    ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
-                    : Path.GetFileName(decision.TargetDirectory);
-                results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? "", label, target, decision.Action, decision.DelayMinutes, decision.Reason, decision.ByAi, decision.Confidence));
+                var stayLabel = selectedProfile is not null && decision.Action != "stay" ? "已在目标中" : "留在原处";
+                var stayReason = selectedProfile is not null && decision.Action != "stay" ? "文件已在正确分类目录中" : decision.Reason;
+                results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? (decision.ByAi ? "AI" : "兜底"), stayLabel, entry.FullName, "stay", 0, stayReason, decision.ByAi, decision.Confidence, PreReadSnippet: decision.PreReadSnippet));
+                continue;
             }
+            var target = Files.FreeTarget(decision.TargetDirectory, entry.Name, reserved, out _);
+            var targetLabel = decision.Library is not null
+                ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
+                : Path.GetFileName(decision.TargetDirectory);
+            results.Add(new SimulationRow(entry.FullName, decision.Rule?.Name ?? selectedProfile?.Name ?? "", targetLabel, target, decision.Action, decision.DelayMinutes, decision.Reason, decision.ByAi, decision.Confidence, PreReadSnippet: decision.PreReadSnippet));
         }
         return results;
     }

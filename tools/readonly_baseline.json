@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "hashed_dirs": {
+    "软著材料": {
+      "工作台使用指南.md": {
+        "size": 6881,
+        "sha256": "5a5c7f22793b8f78bcd8b1fe6c0983d0e528ee375000df70c9ef525ea571830c"
+      },
+      "归序-1.4.0-自研源码汇总.txt": {
+        "size": 243263,
+        "sha256": "f281ee35c7caf94114bff660a4ae35f020b4cddcbd5b40e7e5c1e0eaf0519779"
+      },
+      "材料准备说明.md": {
+        "size": 1419,
+        "sha256": "b670f22b2158a201cdfa7500d9c649b8f2c80306f9aa988da0401f441700cfe9"
+      },
+      "软件功能说明.md": {
+        "size": 2057,
+        "sha256": "fabc30e07e28e137abd06f9f7d7deecace3287a177d6568eb05f366ea07c7aff"
+      }
+    }
+  },
+  "inventory_dirs": {
+    "release": {
+      "exists": true,
+      "top_entries": [
+        "SHA256.json",
+        "v1.1.0",
+        "v1.2.0",
+        "v1.3.0",
+        "v1.4.0",
+        "发布说明.txt",
+        "归序-Setup-v1.0.0.exe",
+        "归序-便携版",
+        "归序-便携版.zip"
+      ],
+      "file_count": 5975,
+      "total_bytes": 783767833,
+      "manifest_sha256": "a2850b0c4972e2c42a8120c3f58bec8d0a8b53571fa3755d82d99077204797cc",
+      "key_files_sha256": {
+        "SHA256.json": "5053578f1c16b1d289d1100e904227900b82b2765530f5a9a2bfc817b3bcbb10",
+        "发布说明.txt": "bbff7e60e717a1622939b686eee92b515e218bfcdf54ec48880060770ffc2e22",
+        "v1.1.0/SHA256.json": "576640fa6ae784902a609c612148972fd7a55820e27a0c5cb5157f70849464a8",
+        "v1.1.0/发布说明.txt": "e02c35337ee703e82e36ce635e7e28510e63047adc19eb855afcb442b8ca0255",
+        "v1.2.0/SHA256.json": "828a459ad871c3b48780ad1b3d6e1e3c2bfaad8ea8cfb37c2647a950c3d01f83",
+        "v1.2.0/发布说明.txt": "45f9f0add331db227dfa4077cf003d54741463d04395b9d923634a675e744b22",
+        "v1.3.0/SHA256.json": "4c535d2a3d3c4135fea63a6b982fbb7c189d89a626f14369a325b43d4004043d",
+        "v1.3.0/发布说明.txt": "64ad25fa71153ecf096162c79c74995938c162ff9fe87735e09533fee057e429",
+        "v1.4.0/SHA256.json": "ef5ac2582b5a2fed43b6c7e56a6743e73f79e411dc3d52fd59b599ef92b6e979",
+        "v1.4.0/发布说明.txt": "84594131fc60716369ddbac8a96aec73bc97501b24e302ddcc3c9e92d3933dc0",
+        "归序-便携版/使用说明.txt": "0cf49b6c6f533fceccb6c1d8d96cac06195b61ba8cfe8e2f3157065a23004e14"
+      }
+    }
+  }
+}

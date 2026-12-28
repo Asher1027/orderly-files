@@ -25,6 +25,7 @@ public sealed partial class MainWindow
     private readonly HashSet<string> _treeLoading = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, (string Name, string Glyph)> _knownPlaces = new(StringComparer.OrdinalIgnoreCase);
     private string? _draggingFavorite;
+    private Border? _sidebarAutoItem;
 
     // ── 收藏夹 ───────────────────────────────────────────────
 
@@ -412,7 +413,12 @@ public sealed partial class MainWindow
         var pending = _autoStatus?.PendingSuggestions ?? 0;
         var autoItem = Clickable(
             _ui.SidebarItem(Glyph.Automation, "自动化", _page == "automation", badge: pending > 0 ? pending.ToString() : null),
-            () => ShowPageAsync("automation"));
+            async () =>
+            {
+                await ShowPageAsync("automation");
+                OnOnboardingAutomationOpened();
+            });
+        _sidebarAutoItem = autoItem;
         ToolTipService.SetToolTip(autoItem, "建议中心、下载监测与分流规则；也可把文件拖到这里按分流规则自动分类");
         AttachAutoClassifyDropTarget(autoItem);
         SidebarBottom.Children.Add(autoItem);

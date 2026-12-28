@@ -10,7 +10,9 @@ public sealed record SuggestionItem(
     string TargetPath,
     long Size,
     string Reason,
-    double CreatedUnix);
+    double CreatedUnix,
+    bool NeedsTarget = false,
+    string? Snippet = null);
 
 /// <summary>用户多次做同一归类后浮现的规则生成提示（如“你已经 3 次把含‘发票’的文件归入 工作资料 › 发票”）。</summary>
 public sealed record HabitHint(
@@ -50,7 +52,9 @@ public sealed class SuggestionStore
                 size INTEGER NOT NULL DEFAULT 0,
                 reason TEXT NOT NULL,
                 created REAL NOT NULL,
-                status TEXT NOT NULL);
+                status TEXT NOT NULL,
+                needs_target INTEGER NOT NULL DEFAULT 0,
+                snippet TEXT);
             CREATE INDEX IF NOT EXISTS suggestions_status ON suggestions(status, created DESC);
             CREATE TABLE IF NOT EXISTS habits (
                 pattern_key TEXT PRIMARY KEY,
@@ -62,6 +66,31 @@ public sealed class SuggestionStore
                 dismissed INTEGER NOT NULL DEFAULT 0);
             """;
         command.ExecuteNonQuery();
+        EnsureColumns(connection);
+    }
+
+    private static void EnsureColumns(Microsoft.Data.Sqlite.SqliteConnection connection)
+    {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(suggestions)";
+            using var reader = pragma.ExecuteReader();
+            while (reader.Read())
+                existing.Add(reader.GetString(1));
+        }
+        if (!existing.Contains("needs_target"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE suggestions ADD COLUMN needs_target INTEGER NOT NULL DEFAULT 0";
+            alter.ExecuteNonQuery();
+        }
+        if (!existing.Contains("snippet"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE suggestions ADD COLUMN snippet TEXT";
+            alter.ExecuteNonQuery();
+        }
     }
 
     private Db Open() => new(DatabasePath);
@@ -74,7 +103,16 @@ public sealed class SuggestionStore
     /// 写入或刷新一条待处理建议。如果同一个文件（同一签名）之前已经被用户忽略，则跳过不打扰；
     /// 返回是否新增了待处理项。
     /// </summary>
-    public bool UpsertPending(string sourcePath, string origin, string? libraryId, string targetLabel, string targetRoot, string targetPath, string reason)
+    public bool UpsertPending(
+        string sourcePath,
+        string origin,
+        string? libraryId,
+        string targetLabel,
+        string targetRoot,
+        string targetPath,
+        string reason,
+        bool needsTarget = false,
+        string? snippet = null)
     {
         if (!File.Exists(sourcePath) || Files.IsLink(sourcePath))
             return false;
@@ -82,6 +120,7 @@ public sealed class SuggestionStore
         var sigText = SignatureText(sig);
         var key = Key(sourcePath);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        var needsInt = needsTarget ? 1 : 0;
         using var db = Open();
         var existing = db.First("SELECT id, signature, status FROM suggestions WHERE sourcekey=?", key);
         if (existing is not null)
@@ -90,14 +129,14 @@ public sealed class SuggestionStore
                 return false;
             var wasPending = existing.Text("status") == "pending";
             db.Run("""
-                UPDATE suggestions SET source=?, signature=?, origin=?, library_id=?, target_label=?, target_root=?, target=?, size=?, reason=?, created=?, status='pending'
+                UPDATE suggestions SET source=?, signature=?, origin=?, library_id=?, target_label=?, target_root=?, target=?, size=?, reason=?, created=?, status='pending', needs_target=?, snippet=?
                 WHERE sourcekey=?
-                """, sourcePath, sigText, origin, libraryId, targetLabel, targetRoot, targetPath, sig[0], reason, now, key);
+                """, sourcePath, sigText, origin, libraryId, targetLabel, targetRoot, targetPath, sig[0], reason, now, needsInt, snippet, key);
             db.Commit();
             return !wasPending;
         }
-        db.Run("INSERT INTO suggestions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
-            Guid.NewGuid().ToString("N")[..16], sourcePath, key, sigText, origin, libraryId, targetLabel, targetRoot, targetPath, sig[0], reason, now);
+        db.Run("INSERT INTO suggestions(id, source, sourcekey, signature, origin, library_id, target_label, target_root, target, size, reason, created, status, needs_target, snippet) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
+            Guid.NewGuid().ToString("N")[..16], sourcePath, key, sigText, origin, libraryId, targetLabel, targetRoot, targetPath, sig[0], reason, now, needsInt, snippet);
         db.Commit();
         return true;
     }
@@ -129,7 +168,9 @@ public sealed class SuggestionStore
                 row.Text("target"),
                 row.Long("size"),
                 row.Text("reason"),
-                row.Real("created") ?? 0));
+                row.Real("created") ?? 0,
+                row.Flag("needs_target"),
+                row.TextOrNull("snippet")));
         }
         if (stale.Count > 0)
         {
@@ -156,7 +197,8 @@ public sealed class SuggestionStore
                 selected.Add(new SuggestionItem(
                     row.Text("id"), row.Text("source"), row.Text("origin"), row.TextOrNull("library_id"),
                     row.Text("target_label"), row.Text("target_root"), row.Text("target"),
-                    row.Long("size"), row.Text("reason"), row.Real("created") ?? 0));
+                    row.Long("size"), row.Text("reason"), row.Real("created") ?? 0,
+                    row.Flag("needs_target"), row.TextOrNull("snippet")));
             }
         }
         if (selected.Count == 0)
@@ -165,9 +207,19 @@ public sealed class SuggestionStore
         string? overriddenDir = null;
         if (!string.IsNullOrWhiteSpace(customTargetFolder))
         {
-            overriddenDir = Path.GetFullPath(customTargetFolder);
+            var trimmedDest = customTargetFolder.Trim();
+            if (!Path.IsPathFullyQualified(trimmedDest))
+                throw new GuixuException("目标文件夹路径必须是完整的绝对路径。");
+            overriddenDir = Path.GetFullPath(trimmedDest);
+            if (File.Exists(overriddenDir))
+                throw new GuixuException("指定的目标路径是一个文件，请选择文件夹。");
+            if (Directory.Exists(overriddenDir) && Files.IsLink(overriddenDir))
+                throw new GuixuException("不支持把文件移动到目录链接中，请选择真实文件夹。");
             Directory.CreateDirectory(overriddenDir);
         }
+
+        if (overriddenDir is null && selected.Any(i => i.NeedsTarget || string.IsNullOrWhiteSpace(i.TargetPath)))
+            throw new GuixuException("存在尚未确定去向的文件，请先点击“指定去向”为其选择目标文件夹。");
 
         var planRows = new List<PlanRow>();
         var reserved = new HashSet<string>();
@@ -176,13 +228,16 @@ public sealed class SuggestionStore
             if (!File.Exists(item.SourcePath))
                 continue;
             var name = Path.GetFileName(item.SourcePath);
+            var sourceDir = Path.GetDirectoryName(Path.GetFullPath(item.SourcePath))!;
             var dir = overriddenDir ?? Path.GetDirectoryName(item.TargetPath)!;
+            if (Paths.Same(sourceDir, dir))
+                throw new GuixuException($"目标文件夹与“{name}”当前所在目录相同，请选择具体的子目录或其他目标文件夹。");
             var target = Files.FreeTarget(dir, name, reserved, out var renamed);
             var sig = Files.Signature(item.SourcePath);
             planRows.Add(new PlanRow
             {
                 Source = item.SourcePath,
-                SourceRoot = Path.GetDirectoryName(item.SourcePath),
+                SourceRoot = sourceDir,
                 Target = target,
                 Signature = sig,
                 Size = sig[0],
@@ -269,8 +324,19 @@ public sealed class SuggestionStore
     private static string? ExtractKeyword(string stem)
     {
         // 提取前段有意义的中文或英文词（去掉日期和纯数字后缀）。
-        var tokens = System.Text.RegularExpressions.Regex.Split(stem, @"[\s_\-\(\)（）\[\]\d]+")
-            .Select(t => t.Trim()).Where(t => t.Length is >= 2 and <= 12).ToList();
-        return tokens.FirstOrDefault();
+        try
+        {
+            var tokens = System.Text.RegularExpressions.Regex.Split(
+                    stem,
+                    @"[\s_\-\(\)（）\[\]\d]+",
+                    System.Text.RegularExpressions.RegexOptions.None,
+                    TimeSpan.FromMilliseconds(200))
+                .Select(t => t.Trim()).Where(t => t.Length is >= 2 and <= 12).ToList();
+            return tokens.FirstOrDefault();
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return null;
+        }
     }
 }

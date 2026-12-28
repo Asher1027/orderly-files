@@ -104,8 +104,8 @@ public sealed partial class MainWindow
             if (await SaveAutomationSettingsAsync(settings))
                 ShowToast("已保存后台、外壳与通知设置");
         };
-        var openGuide = _ui.Subtle("查看三步新手引导", Glyph.Info);
-        openGuide.Click += async (_, _) => await ShowOnboardingDialogAsync();
+        var openGuide = _ui.Subtle("重新查看新手引导", Glyph.Info);
+        openGuide.Click += async (_, _) => await StartOnboardingTourAsync(persistOnFinish: false);
         panel.Children.Add(_ui.Card(Ui.V(Space3,
             _ui.Subtitle("后台常驻、系统集成与回收区"),
             Ui.Columns("*,*", Space4, closeTray, autoStart),
@@ -295,49 +295,6 @@ public sealed partial class MainWindow
             Ui.H(Space2, legacyBox, importCustom)), Space4));
 
         return PageLayout("设置", "归序 · 文件工作台（2.0）后台常驻、通知、全局索引、配置迁移与旧版数据导入。", panel);
-    }
-
-    private async Task ShowOnboardingDialogAsync()
-    {
-        var settings = _autoStatus?.Settings;
-        var enableDl = new CheckBox
-        {
-            Content = "开启下载文件夹监测（先给建议模式，不擅自移动）",
-            IsChecked = settings?.DownloadWatchEnabled ?? false,
-        };
-        var body = Ui.V(Space3,
-            _ui.Card(Ui.V(2,
-                _ui.Text("1. 常用位置与双栏整理", bold: true),
-                _ui.Caption("左侧已固定桌面、下载、文档等常用文件夹；随时可点顶部“双栏”（Ctrl+Shift+D）在两个文件夹间直接拖动整理。")), Space3),
-            _ui.Card(Ui.V(Space1,
-                _ui.Text("2. 设好目标与监控，新文件自动归位", bold: true),
-                _ui.Caption("在“自动化”页先选几个目标文件夹，再把桌面、下载、微信等目录设为监控，新文件就会自动归入对应目录。"),
-                enableDl), Space3),
-            _ui.Card(Ui.V(2,
-                _ui.Text("3. 悬浮球拖入与 Alt+S 全局快搜", bold: true),
-                _ui.Caption("把任意文件拖到屏幕边缘悬浮球即可自动归位并 5 秒内一键撤销；任意界面按 Alt+S 立即搜索文件或输入“整理下载”执行命令。")), Space3));
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = Root.XamlRoot,
-            Title = "欢迎使用归序 2.0 · 文件工作台",
-            Content = body,
-            PrimaryButtonText = "开始使用",
-            CloseButtonText = "稍后",
-            DefaultButton = ContentDialogButton.Primary,
-            RequestedTheme = Root.ActualTheme,
-        };
-        var choice = await dialog.ShowAsync();
-        if (settings is not null)
-        {
-            settings.OnboardingShown = true;
-            if (choice == ContentDialogResult.Primary && enableDl.IsChecked == true)
-            {
-                settings.DownloadWatchEnabled = true;
-                settings.DownloadMode = "suggest";
-            }
-            await SaveAutomationSettingsAsync(settings);
-        }
     }
 
     private async Task RunLegacyImportAsync(string? path)

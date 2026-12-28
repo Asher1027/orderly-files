@@ -121,7 +121,7 @@ public sealed class WatchScanner(double settleSeconds = 4, double retrySeconds =
             var candidates = new List<string>();
             foreach (var entry in entries)
             {
-                if (entry.Name.StartsWith('.') || Files.Suffix(entry.Name).ToLowerInvariant() is ".tmp" or ".part" or ".crdownload")
+                if (Files.IsIgnoredSystemOrTemp(entry.Name))
                     continue;
                 (long Size, long Mtime) signature;
                 var normalized = Paths.Key(entry.FullName);

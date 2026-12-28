@@ -26,11 +26,22 @@ public sealed class Profile
     [JsonPropertyName("hosting")] public string? Hosting { get; set; }
     /// <summary>自动接收条件（供监控文件夹自动分流使用，如“类型=图片”“关键词=发票,合同”或“*”表示接收全部）。</summary>
     [JsonPropertyName("accept")] public string? Accept { get; set; }
-    /// <summary>给 AI 看的自然语言说明（如“存放大学课程PPT、实验报告、作业”），用于语义分流。</summary>
+    /// <summary>给 AI 看的自然语言说明（如“存放大学课程PPT、实验报告、作业”），自动分类前优先读取。</summary>
     [JsonPropertyName("ai_description")] public string? AiDescription { get; set; }
-    /// <summary>为 true 时文件直接放入该目标文件夹根目录，不额外建子目录；为 false 时按内部规则继续分子目录。</summary>
+    /// <summary>扫描或 AI 分析得出的文件夹组织结构摘要。</summary>
+    [JsonPropertyName("folder_summary")] public string? FolderSummary { get; set; }
+    /// <summary>扫描识别出的用户已有分类子文件夹列表及各自概况。</summary>
+    [JsonPropertyName("known_subfolders")] public List<FolderCategoryInfo>? KnownSubfolders { get; set; }
+    /// <summary>是否优先沿用文件夹内已有的分类子目录（文档/图片等预设规则退居次要兜底）。</summary>
+    [JsonPropertyName("prefer_existing_folders")] public bool? PreferExistingFolders { get; set; }
+    /// <summary>为 true 时文件直接放入该目标文件夹根目录，不额外建子目录；为 false 时优先按已有目录或规则分子目录。</summary>
     [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
+
+    /// <summary>实际是否启用“优先沿用已有子目录/自然语言描述”模式（兼容旧配置）。</summary>
+    [JsonIgnore]
+    public bool EffectivePreferExistingFolders =>
+        PreferExistingFolders ?? (!string.IsNullOrWhiteSpace(AiDescription) || KnownSubfolders is { Count: > 0 });
 
     public Profile Clone() => new()
     {
@@ -43,6 +54,9 @@ public sealed class Profile
         Hosting = Hosting,
         Accept = Accept,
         AiDescription = AiDescription,
+        FolderSummary = FolderSummary,
+        KnownSubfolders = KnownSubfolders is null ? null : [.. KnownSubfolders.Select(s => s.Clone())],
+        PreferExistingFolders = PreferExistingFolders,
         Flat = Flat,
         Extra = Extra is null ? null : new(Extra),
     };
@@ -430,14 +444,17 @@ public sealed class Registry
         return true;
     }
 
-    /// <summary>保存一个托管库并创建它的子文件夹。返回保存后的副本，路径已解析为真实路径。</summary>
+    /// <summary>保存一个托管库。若目录已有用户子目录或启用“优先已有目录”，绝不向磁盘塞入空的预设子目录。</summary>
     public Profile Save(Profile profile)
     {
         ManagedRules.CheckProfile(profile);
         var root = Paths.Resolve(profile.Path);
         if (Profiles.Any(other => other.Id != profile.Id && Paths.Same(other.Path, root)))
             throw new GuixuException("这个文件夹已经被托管。");
-        if (!profile.Flat)
+        var hasDiskSubfolders = Directory.Exists(root)
+            && Directory.EnumerateDirectories(root).Any(d => !Path.GetFileName(d).StartsWith('.'));
+        var materializeRuleDirs = !profile.Flat && !profile.EffectivePreferExistingFolders && !hasDiskSubfolders && profile.Rules.Count > 0;
+        if (materializeRuleDirs)
         {
             var names = profile.Rules.Select(rule => rule.Name).Append(profile.Fallback).ToList();
             foreach (var name in names)

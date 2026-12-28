@@ -103,6 +103,7 @@ public static class TagMethods
 public static class OrganizeMethods
 {
     public const string Libraries = "organize.libraries";
+    public const string ScanFolder = "organize.scanFolder";
     public const string CreateLibrary = "organize.createLibrary";
     public const string SaveLibrary = "organize.saveLibrary";
     public const string DeleteLibrary = "organize.deleteLibrary";
@@ -217,6 +218,37 @@ public sealed class RuleDto
     [JsonPropertyName("match")] public string Match { get; set; } = "";
 }
 
+public sealed class FolderCategoryDto
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("fileCount")] public int FileCount { get; set; }
+    [JsonPropertyName("sampleFiles")] public List<string> SampleFiles { get; set; } = [];
+    [JsonPropertyName("dominantTypes")] public List<string> DominantTypes { get; set; } = [];
+    [JsonPropertyName("summary")] public string? Summary { get; set; }
+}
+
+public sealed class FolderScanRequest
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("description")] public string? Description { get; set; }
+    [JsonPropertyName("useAi")] public bool? UseAi { get; set; }
+}
+
+public sealed class FolderScanReply
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("hasExistingCategories")] public bool HasExistingCategories { get; set; }
+    [JsonPropertyName("rootFileCount")] public int RootFileCount { get; set; }
+    [JsonPropertyName("totalFileCount")] public int TotalFileCount { get; set; }
+    [JsonPropertyName("localSummary")] public string LocalSummary { get; set; } = "";
+    [JsonPropertyName("aiSummary")] public string? AiSummary { get; set; }
+    [JsonPropertyName("suggestedDescription")] public string? SuggestedDescription { get; set; }
+    [JsonPropertyName("usedAi")] public bool UsedAi { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("rootSampleFiles")] public List<string> RootSampleFiles { get; set; } = [];
+    [JsonPropertyName("subfolders")] public List<FolderCategoryDto> Subfolders { get; set; } = [];
+}
+
 public sealed class LibraryDto
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
@@ -227,6 +259,9 @@ public sealed class LibraryDto
     [JsonPropertyName("hosting")] public string Hosting { get; set; } = "index_only";
     [JsonPropertyName("accept")] public string? Accept { get; set; }
     [JsonPropertyName("aiDescription")] public string? AiDescription { get; set; }
+    [JsonPropertyName("folderSummary")] public string? FolderSummary { get; set; }
+    [JsonPropertyName("preferExistingFolders")] public bool PreferExistingFolders { get; set; }
+    [JsonPropertyName("knownSubfolders")] public List<FolderCategoryDto> KnownSubfolders { get; set; } = [];
     [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonPropertyName("rules")] public int Rules { get; set; }
     [JsonPropertyName("ruleItems")] public List<RuleDto> RuleItems { get; set; } = [];
@@ -247,6 +282,9 @@ public sealed class CreateLibraryRequest
     [JsonPropertyName("hosting")] public string? Hosting { get; set; }
     [JsonPropertyName("accept")] public string? Accept { get; set; }
     [JsonPropertyName("aiDescription")] public string? AiDescription { get; set; }
+    [JsonPropertyName("folderSummary")] public string? FolderSummary { get; set; }
+    [JsonPropertyName("preferExistingFolders")] public bool? PreferExistingFolders { get; set; }
+    [JsonPropertyName("knownSubfolders")] public List<FolderCategoryDto>? KnownSubfolders { get; set; }
     [JsonPropertyName("flat")] public bool Flat { get; set; }
     [JsonPropertyName("template")] public string? Template { get; set; }
     [JsonPropertyName("rules")] public List<RuleDto>? Rules { get; set; }
@@ -335,8 +373,9 @@ public sealed class AutomationSettingsDto
 public sealed class AiConfigDto
 {
     [JsonPropertyName("enabled")] public bool Enabled { get; set; }
-    [JsonPropertyName("strategy")] public string Strategy { get; set; } = "hybrid";
+    [JsonPropertyName("strategy")] public string Strategy { get; set; } = "ai_first";
     [JsonPropertyName("provider")] public string Provider { get; set; } = "deepseek";
+    [JsonPropertyName("apiFormat")] public string ApiFormat { get; set; } = "chat_completions";
     [JsonPropertyName("baseUrl")] public string BaseUrl { get; set; } = "https://api.deepseek.com/v1";
     [JsonPropertyName("model")] public string Model { get; set; } = "deepseek-chat";
     [JsonPropertyName("hasApiKey")] public bool HasApiKey { get; set; }
@@ -348,10 +387,13 @@ public sealed class AiConfigDto
     [JsonPropertyName("confidenceThreshold")] public double ConfidenceThreshold { get; set; } = 0.75;
     [JsonPropertyName("timeoutSeconds")] public int TimeoutSeconds { get; set; } = 25;
     [JsonPropertyName("lastError")] public string? LastError { get; set; }
+    [JsonPropertyName("ready")] public bool Ready { get; set; }
+    [JsonPropertyName("notReadyReason")] public string? NotReadyReason { get; set; }
 }
 
 public sealed class AiTestRequest
 {
+    [JsonPropertyName("apiFormat")] public string ApiFormat { get; set; } = "";
     [JsonPropertyName("baseUrl")] public string BaseUrl { get; set; } = "";
     [JsonPropertyName("model")] public string Model { get; set; } = "";
     [JsonPropertyName("apiKey")] public string? ApiKey { get; set; }
@@ -628,6 +670,8 @@ public sealed class SimulationRowDto
     [JsonPropertyName("reason")] public string Reason { get; set; } = "";
     [JsonPropertyName("byAi")] public bool ByAi { get; set; }
     [JsonPropertyName("confidence")] public double? Confidence { get; set; }
+    [JsonPropertyName("needsUserInput")] public bool NeedsUserInput { get; set; }
+    [JsonPropertyName("snippet")] public string? Snippet { get; set; }
 }
 
 public sealed class SimulateReply
@@ -647,6 +691,8 @@ public sealed class SuggestionDto
     [JsonPropertyName("size")] public long Size { get; set; }
     [JsonPropertyName("reason")] public string Reason { get; set; } = "";
     [JsonPropertyName("created")] public double Created { get; set; }
+    [JsonPropertyName("needsTarget")] public bool NeedsTarget { get; set; }
+    [JsonPropertyName("snippet")] public string? Snippet { get; set; }
 }
 
 public sealed class HabitHintDto
@@ -883,6 +929,9 @@ public sealed class TaskSummary
 [JsonSerializable(typeof(FolderTagsReply))]
 [JsonSerializable(typeof(TagItemsReply))]
 [JsonSerializable(typeof(LibrariesReply))]
+[JsonSerializable(typeof(FolderCategoryDto))]
+[JsonSerializable(typeof(FolderScanRequest))]
+[JsonSerializable(typeof(FolderScanReply))]
 [JsonSerializable(typeof(CreateLibraryRequest))]
 [JsonSerializable(typeof(OrganizePreviewRequest))]
 [JsonSerializable(typeof(OrganizePreviewReply))]

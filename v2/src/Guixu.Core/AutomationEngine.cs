@@ -149,9 +149,21 @@ public sealed class AutomationEngine : IDisposable
         {
             var interval = TimeSpan.FromMilliseconds(Math.Clamp(_settleSeconds * 350, 80, 1500));
             if (_timer is null)
-                _timer = new Timer(_ => Tick(), null, interval, interval);
+                _timer = new Timer(_ => SafeTick(), null, interval, interval);
             else
                 _timer.Change(interval, interval);
+        }
+    }
+
+    private void SafeTick()
+    {
+        try
+        {
+            Tick();
+        }
+        catch (Exception ex) when (Errors.IsExpected(ex))
+        {
+            // 隔离单次扫描异常，绝不让线程池 Timer 回调未捕获异常终止后台常驻进程
         }
     }
 
@@ -205,10 +217,19 @@ public sealed class AutomationEngine : IDisposable
                     foreach (var (file, key) in readyFiles)
                     {
                         var decision = decisions[file.FullName];
+                        if (decision.Action == "needs_user")
+                        {
+                            var label = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                            var sugOrigin = decision.ByAi ? "下载监测 · AI" : "下载监测";
+                            if (Suggestions.UpsertPending(file.FullName, sugOrigin, decision.Library?.Id, label, decision.TargetRoot, "", decision.Reason, needsTarget: true, snippet: decision.PreReadSnippet))
+                                suggestionsAdded = true;
+                            _attempted[key] = nowSec;
+                            continue;
+                        }
                         if (decision.Action == "stay" || Paths.Same(dl, decision.TargetDirectory))
                             continue;
-                        var label = decision.Library is not null
-                            ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
+                        var targetLabel = decision.Library is not null
+                            ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
                             : Path.GetFileName(decision.TargetDirectory);
                         if (decision.Action == "delay")
                         {
@@ -216,7 +237,7 @@ public sealed class AutomationEngine : IDisposable
                             if (ageMinutes < decision.DelayMinutes)
                             {
                                 var remain = Math.Max(1, (int)Math.Ceiling(decision.DelayMinutes - ageMinutes));
-                                nextDelayed[file.FullName] = new DelayedFileInfo(file.FullName, label, remain);
+                                nextDelayed[file.FullName] = new DelayedFileInfo(file.FullName, targetLabel, remain);
                                 keepPolling = true;
                                 continue;
                             }
@@ -225,7 +246,7 @@ public sealed class AutomationEngine : IDisposable
                         {
                             var target = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out _);
                             var sugOrigin = decision.ByAi ? "下载监测 · AI" : "下载监测";
-                            if (Suggestions.UpsertPending(file.FullName, sugOrigin, decision.Library?.Id, label, decision.TargetRoot, target, decision.Reason))
+                            if (Suggestions.UpsertPending(file.FullName, sugOrigin, decision.Library?.Id, targetLabel, decision.TargetRoot, target, decision.Reason, snippet: decision.PreReadSnippet))
                                 suggestionsAdded = true;
                             _attempted[key] = nowSec;
                             continue;
@@ -311,10 +332,18 @@ public sealed class AutomationEngine : IDisposable
                 foreach (var file in readyFiles)
                 {
                     var decision = decisions[file.FullName];
+                    if (decision.Action == "needs_user")
+                    {
+                        var needLabel = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                        var sugOrigin = decision.ByAi ? $"{originLabel} · AI" : originLabel;
+                        if (Suggestions.UpsertPending(file.FullName, sugOrigin, decision.Library?.Id, needLabel, decision.TargetRoot, "", decision.Reason, needsTarget: true, snippet: decision.PreReadSnippet))
+                            suggestionsAdded = true;
+                        continue;
+                    }
                     if (decision.Action == "stay" || Paths.Same(watch.Source, decision.TargetDirectory))
                         continue;
                     var label = decision.Library is not null
-                        ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
+                        ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
                         : Path.GetFileName(decision.TargetDirectory);
                     if (decision.Action == "delay")
                     {
@@ -331,7 +360,7 @@ public sealed class AutomationEngine : IDisposable
                     {
                         var target = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out _);
                         var sugOrigin = decision.ByAi ? $"{originLabel} · AI" : originLabel;
-                        if (Suggestions.UpsertPending(file.FullName, sugOrigin, decision.Library?.Id, label, decision.TargetRoot, target, decision.Reason))
+                        if (Suggestions.UpsertPending(file.FullName, sugOrigin, decision.Library?.Id, label, decision.TargetRoot, target, decision.Reason, snippet: decision.PreReadSnippet))
                             suggestionsAdded = true;
                         continue;
                     }
@@ -355,57 +384,52 @@ public sealed class AutomationEngine : IDisposable
                 continue;
             }
 
-            // 绑定单个目标文件夹：平铺直放或按库内子规则归位
-            List<PlanRow> singleRows;
-            string planRoot = Paths.Resolve(profile!.Path);
-            if (profile.Flat)
+            // 绑定单个目标文件夹：优先读取自然语言描述、已有子目录结构与文件预读内容
+            var planRoot = Paths.Resolve(profile!.Path);
+            var singleDecisions = DispatchPlanner.EvaluateForProfileBatch([.. readyFiles.Select(f => f.FullName)], profile, settings, watch.Mode ?? "auto", Ai);
+            var singleRows = new List<PlanRow>();
+            var singleReserved = new HashSet<string>();
+            var singleAnyAi = false;
+            foreach (var file in readyFiles)
             {
-                singleRows = [];
-                var reserved = new HashSet<string>();
-                foreach (var file in readyFiles)
+                var d = singleDecisions[file.FullName];
+                if (d.Action == "needs_user")
                 {
-                    if (Paths.Same(Path.GetDirectoryName(file.FullName)!, planRoot))
-                        continue;
-                    var target = Files.FreeTarget(planRoot, file.Name, reserved, out var renamed);
-                    var sig = Files.Signature(file.FullName);
-                    singleRows.Add(new PlanRow
-                    {
-                        Source = file.FullName,
-                        SourceRoot = watch.Source,
-                        Target = target,
-                        Signature = sig,
-                        Size = sig[0],
-                        Reason = $"监控归入「{profile.Name}」",
-                        Conflict = renamed ? "重名，已编号" : null,
-                    });
-                }
-            }
-            else
-            {
-                var plan = ManagedRules.TransferPlan(profile, files: readyFiles.Select(f => f.FullName));
-                singleRows = plan.Rows;
-                planRoot = plan.Root;
-            }
-
-            if (singleRows.Count == 0)
-                continue;
-            if (watch.Mode == "suggest")
-            {
-                foreach (var row in singleRows)
-                {
-                    var sub = Path.GetFileName(Path.GetDirectoryName(row.Target)!);
-                    var label = profile.Flat ? profile.Name : $"{profile.Name} › {sub}";
-                    if (Suggestions.UpsertPending(row.Source, originLabel, profile.Id, label, planRoot, row.Target, row.Reason ?? ""))
+                    var sugOrigin = d.ByAi ? $"{originLabel} · AI" : originLabel;
+                    if (Suggestions.UpsertPending(file.FullName, sugOrigin, profile.Id, $"{profile.Name} › 待补充去向", planRoot, "", d.Reason, needsTarget: true, snippet: d.PreReadSnippet))
                         suggestionsAdded = true;
+                    continue;
                 }
+                if (d.Action == "stay" || Paths.Same(watch.Source, d.TargetDirectory))
+                    continue;
+                var target = Files.FreeTarget(d.TargetDirectory, file.Name, singleReserved, out var renamed);
+                var label = profile.Flat ? profile.Name : $"{profile.Name} › {Path.GetRelativePath(planRoot, d.TargetDirectory)}";
+                if (d.Action == "suggest")
+                {
+                    var sugOrigin = d.ByAi ? $"{originLabel} · AI" : originLabel;
+                    if (Suggestions.UpsertPending(file.FullName, sugOrigin, profile.Id, label, planRoot, target, d.Reason, snippet: d.PreReadSnippet))
+                        suggestionsAdded = true;
+                    continue;
+                }
+                var sig = Files.Signature(file.FullName);
+                if (d.ByAi)
+                    singleAnyAi = true;
+                singleRows.Add(new PlanRow
+                {
+                    Source = file.FullName,
+                    SourceRoot = watch.Source,
+                    Target = target,
+                    Signature = sig,
+                    Size = sig[0],
+                    Reason = d.Reason,
+                    Conflict = renamed ? "重名，已编号" : null,
+                });
             }
-            else
-            {
-                RunAutoBatch(singleRows, originLabel, planRoot);
-            }
+            if (singleRows.Count > 0)
+                RunAutoBatch(singleRows, singleAnyAi ? $"{originLabel} · AI" : originLabel, planRoot);
         }
 
-        // 3. 文件夹托管三档（suggest / auto）
+        // 3. 文件夹托管三档（suggest / auto）：优先读取该目录的自然语言描述、已有子目录与文件预读内容
         foreach (var profile in profiles.Where(p => p.Hosting is "suggest" or "auto" && Directory.Exists(p.Path) && !Files.IsLink(p.Path)))
         {
             var readyFiles = new List<string>();
@@ -427,22 +451,49 @@ public sealed class AutomationEngine : IDisposable
             }
             if (readyFiles.Count == 0)
                 continue;
-            var plan = ManagedRules.HostingPlan(profile, readyFiles);
-            if (plan.Rows.Count == 0)
-                continue;
-            if (profile.Hosting == "suggest")
+
+            var hostRoot = Paths.Resolve(profile.Path);
+            var hostDecisions = DispatchPlanner.EvaluateForProfileBatch(readyFiles, profile, settings, profile.Hosting!, Ai);
+            var hostRows = new List<PlanRow>();
+            var hostReserved = new HashSet<string>();
+            var hostAnyAi = false;
+            foreach (var filePath in readyFiles)
             {
-                foreach (var row in plan.Rows)
+                var d = hostDecisions[filePath];
+                if (d.Action == "needs_user")
                 {
-                    var sub = Path.GetFileName(Path.GetDirectoryName(row.Target)!);
-                    if (Suggestions.UpsertPending(row.Source, "文件夹托管", profile.Id, $"{profile.Name} › {sub}", plan.Root, row.Target, row.Reason ?? ""))
+                    var sugOrigin = d.ByAi ? "文件夹托管 · AI" : "文件夹托管";
+                    if (Suggestions.UpsertPending(filePath, sugOrigin, profile.Id, $"{profile.Name} › 待补充去向", hostRoot, "", d.Reason, needsTarget: true, snippet: d.PreReadSnippet))
                         suggestionsAdded = true;
+                    continue;
                 }
+                if (d.Action == "stay" || Paths.Same(Path.GetDirectoryName(filePath)!, d.TargetDirectory))
+                    continue;
+                var target = Files.FreeTarget(d.TargetDirectory, Path.GetFileName(filePath), hostReserved, out var renamed);
+                var sub = Path.GetRelativePath(hostRoot, d.TargetDirectory);
+                if (d.Action == "suggest")
+                {
+                    var sugOrigin = d.ByAi ? "文件夹托管 · AI" : "文件夹托管";
+                    if (Suggestions.UpsertPending(filePath, sugOrigin, profile.Id, $"{profile.Name} › {sub}", hostRoot, target, d.Reason, snippet: d.PreReadSnippet))
+                        suggestionsAdded = true;
+                    continue;
+                }
+                var sig = Files.Signature(filePath);
+                if (d.ByAi)
+                    hostAnyAi = true;
+                hostRows.Add(new PlanRow
+                {
+                    Source = filePath,
+                    SourceRoot = hostRoot,
+                    Target = target,
+                    Signature = sig,
+                    Size = sig[0],
+                    Reason = d.Reason,
+                    Conflict = renamed ? "重名，已编号" : null,
+                });
             }
-            else
-            {
-                RunAutoBatch(plan.Rows, "文件夹托管", plan.Root);
-            }
+            if (hostRows.Count > 0)
+                RunAutoBatch(hostRows, hostAnyAi ? "文件夹托管 · AI" : "文件夹托管", hostRoot);
         }
 
         lock (_gate)
@@ -486,15 +537,22 @@ public sealed class AutomationEngine : IDisposable
         foreach (var file in files)
         {
             var decision = decisions[file.FullName];
+            if (decision.Action == "needs_user")
+            {
+                var needLabel = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                if (Suggestions.UpsertPending(file.FullName, decision.ByAi ? "一键整理下载 · AI" : "一键整理下载", decision.Library?.Id, needLabel, decision.TargetRoot, "", decision.Reason, needsTarget: true, snippet: decision.PreReadSnippet))
+                    suggested = true;
+                continue;
+            }
             if (decision.Action == "stay" || Paths.Same(dl, decision.TargetDirectory))
                 continue;
             if (decision.Action == "suggest" && decision.ByAi)
             {
                 var sugTarget = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out _);
                 var label = decision.Library is not null
-                    ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
+                    ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
                     : Path.GetFileName(decision.TargetDirectory);
-                if (Suggestions.UpsertPending(file.FullName, "一键整理下载 · AI", decision.Library?.Id, label, decision.TargetRoot, sugTarget, decision.Reason))
+                if (Suggestions.UpsertPending(file.FullName, "一键整理下载 · AI", decision.Library?.Id, label, decision.TargetRoot, sugTarget, decision.Reason, snippet: decision.PreReadSnippet))
                     suggested = true;
                 continue;
             }
@@ -543,15 +601,22 @@ public sealed class AutomationEngine : IDisposable
             foreach (var file in files)
             {
                 var decision = decisions[file.FullName];
+                if (decision.Action == "needs_user")
+                {
+                    var needLabel = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                    if (Suggestions.UpsertPending(file.FullName, decision.ByAi ? $"{originLabel} · AI" : originLabel, decision.Library?.Id, needLabel, decision.TargetRoot, "", decision.Reason, needsTarget: true, snippet: decision.PreReadSnippet))
+                        suggested = true;
+                    continue;
+                }
                 if (decision.Action == "stay" || Paths.Same(watch.Source, decision.TargetDirectory))
                     continue;
                 if (decision.Action == "suggest" && decision.ByAi)
                 {
                     var sugTarget = Files.FreeTarget(decision.TargetDirectory, file.Name, reserved, out _);
                     var label = decision.Library is not null
-                        ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetFileName(decision.TargetDirectory)}")
+                        ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
                         : Path.GetFileName(decision.TargetDirectory);
-                    if (Suggestions.UpsertPending(file.FullName, $"{originLabel} · AI", decision.Library?.Id, label, decision.TargetRoot, sugTarget, decision.Reason))
+                    if (Suggestions.UpsertPending(file.FullName, $"{originLabel} · AI", decision.Library?.Id, label, decision.TargetRoot, sugTarget, decision.Reason, snippet: decision.PreReadSnippet))
                         suggested = true;
                     continue;
                 }
@@ -571,29 +636,42 @@ public sealed class AutomationEngine : IDisposable
         var profile = profiles.FirstOrDefault(p => p.Id == watch.ProfileId)
             ?? throw new GuixuException("绑定的目标文件夹已不存在。");
         var root = Paths.Resolve(profile.Path);
-        if (profile.Flat)
+        var singleDecisions = DispatchPlanner.EvaluateForProfileBatch([.. files.Select(f => f.FullName)], profile, settings, "auto", Ai);
+        var singleSuggested = false;
+        foreach (var file in files)
         {
-            foreach (var file in files)
+            var d = singleDecisions[file.FullName];
+            if (d.Action == "needs_user")
             {
-                if (Paths.Same(watch.Source, root))
-                    continue;
-                var target = Files.FreeTarget(root, file.Name, reserved, out var renamed);
-                var sig = Files.Signature(file.FullName);
-                rows.Add(new PlanRow
-                {
-                    Source = file.FullName, SourceRoot = watch.Source, Target = target,
-                    Signature = sig, Size = sig[0], Reason = $"归入「{profile.Name}」", Conflict = renamed ? "重名，已编号" : null,
-                });
+                if (Suggestions.UpsertPending(file.FullName, d.ByAi ? $"{originLabel} · AI" : originLabel, profile.Id, $"{profile.Name} › 待补充去向", root, "", d.Reason, needsTarget: true, snippet: d.PreReadSnippet))
+                    singleSuggested = true;
+                continue;
             }
-            return rows.Count == 0 ? null : _exclusive(() => Operations.Organize(new OrganizePlan { Root = root, Rows = rows }, origin: originLabel));
+            if (d.Action == "stay" || Paths.Same(watch.Source, d.TargetDirectory))
+                continue;
+            if (d.Action == "suggest" && d.ByAi)
+            {
+                var sugTarget = Files.FreeTarget(d.TargetDirectory, file.Name, reserved, out _);
+                var label = profile.Flat ? profile.Name : $"{profile.Name} › {Path.GetRelativePath(root, d.TargetDirectory)}";
+                if (Suggestions.UpsertPending(file.FullName, $"{originLabel} · AI", profile.Id, label, root, sugTarget, d.Reason, snippet: d.PreReadSnippet))
+                    singleSuggested = true;
+                continue;
+            }
+            var target = Files.FreeTarget(d.TargetDirectory, file.Name, reserved, out var renamed);
+            var sig = Files.Signature(file.FullName);
+            rows.Add(new PlanRow
+            {
+                Source = file.FullName, SourceRoot = watch.Source, Target = target,
+                Signature = sig, Size = sig[0], Reason = d.Reason, Conflict = renamed ? "重名，已编号" : null,
+            });
         }
-
-        var plan = ManagedRules.TransferPlan(profile, files: files.Select(f => f.FullName));
-        return plan.Rows.Count == 0 ? null : _exclusive(() => Operations.Organize(plan, origin: originLabel));
+        if (singleSuggested)
+            OnSuggestionsChanged?.Invoke();
+        return rows.Count == 0 ? null : _exclusive(() => Operations.Organize(new OrganizePlan { Root = root, Rows = rows }, origin: originLabel));
     }
 
-    /// <summary>拖入自动分类：生成预览或直接按分流规则（含 AI）归位。</summary>
-    public OrganizePlan PlanDropClassify(IEnumerable<string> paths)
+    /// <summary>拖入自动分类：生成预览或直接按分流规则（含 AI）归位；forDirectAuto=true 时拦截低置信度与不确定项并送入建议中心。</summary>
+    public OrganizePlan PlanDropClassify(IEnumerable<string> paths, bool forDirectAuto = false)
     {
         var settings = SettingsStore.Load();
         var effective = new AutomationSettings { DownloadMode = "auto", DispatchRules = settings.DispatchRules, Ai = settings.Ai };
@@ -618,9 +696,32 @@ public sealed class AutomationEngine : IDisposable
             validFiles.Add(full);
         }
         var decisions = DispatchPlanner.EvaluateBatch(validFiles, effective, profiles, Ai);
+        var suggested = false;
         foreach (var full in validFiles)
         {
             var decision = decisions[full];
+            if (decision.Action == "needs_user")
+            {
+                if (forDirectAuto)
+                {
+                    var label = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                    if (Suggestions.UpsertPending(full, decision.ByAi ? "拖入分类 · AI" : "拖入分类", decision.Library?.Id, label, decision.TargetRoot, "", decision.Reason, needsTarget: true, snippet: decision.PreReadSnippet))
+                        suggested = true;
+                }
+                skipped.Add(new SkippedItem { Source = full, Reason = decision.Reason });
+                continue;
+            }
+            if (forDirectAuto && decision.Action == "suggest")
+            {
+                var sugTarget = Files.FreeTarget(decision.TargetDirectory, Path.GetFileName(full), reserved, out _);
+                var label = decision.Library is not null
+                    ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
+                    : Path.GetFileName(decision.TargetDirectory);
+                if (Suggestions.UpsertPending(full, decision.ByAi ? "拖入分类 · AI" : "拖入分类", decision.Library?.Id, label, decision.TargetRoot, sugTarget, decision.Reason, snippet: decision.PreReadSnippet))
+                    suggested = true;
+                skipped.Add(new SkippedItem { Source = full, Reason = $"置信度未达自动阈值，已送入建议中心：{decision.Reason}" });
+                continue;
+            }
             if (decision.Action == "stay" || Paths.Same(Path.GetDirectoryName(full)!, decision.TargetDirectory))
             {
                 skipped.Add(new SkippedItem { Source = full, Reason = decision.Reason });
@@ -639,6 +740,8 @@ public sealed class AutomationEngine : IDisposable
                 Conflict = renamed ? "重名，已编号" : null,
             });
         }
+        if (suggested)
+            OnSuggestionsChanged?.Invoke();
         return new OrganizePlan { Root = "", Rows = rows, SkippedItems = skipped };
     }
 
@@ -678,7 +781,9 @@ public sealed class AutomationEngine : IDisposable
             Directory.CreateDirectory(libRoot);
             var reserved = new HashSet<string>();
             var rows = new List<PlanRow>();
+            var validLibFiles = new List<string>();
             var skipped = 0;
+            var suggestedLib = 0;
             foreach (var full in distinct)
             {
                 if (!File.Exists(full) || Files.IsLink(full))
@@ -686,26 +791,34 @@ public sealed class AutomationEngine : IDisposable
                     skipped++;
                     continue;
                 }
-                string targetDir, why;
-                if (profile.Flat)
+                validLibFiles.Add(full);
+            }
+            var libDecisions = DispatchPlanner.EvaluateForProfileBatch(validLibFiles, profile, settings, "auto", Ai);
+            foreach (var full in validLibFiles)
+            {
+                var d = libDecisions[full];
+                if (d.Action == "needs_user")
                 {
-                    targetDir = libRoot;
-                    why = "直接放入";
+                    Suggestions.UpsertPending(full, d.ByAi ? $"悬浮球 · {profile.Name} · AI" : $"悬浮球 · {profile.Name}", profile.Id, $"{profile.Name} › 待补充去向", libRoot, "", d.Reason, needsTarget: true, snippet: d.PreReadSnippet);
+                    suggestedLib++;
+                    continue;
                 }
-                else
+                if (d.Action == "suggest")
                 {
-                    var (sub, classifyReason) = ManagedRules.Classify(full, profile);
-                    targetDir = Path.Combine(libRoot, sub);
-                    why = classifyReason;
+                    var sugTarget = Files.FreeTarget(d.TargetDirectory, Path.GetFileName(full), reserved, out _);
+                    var sugLabel = profile.Flat ? profile.Name : $"{profile.Name} › {Path.GetRelativePath(libRoot, d.TargetDirectory)}";
+                    Suggestions.UpsertPending(full, d.ByAi ? $"悬浮球 · {profile.Name} · AI" : $"悬浮球 · {profile.Name}", profile.Id, sugLabel, libRoot, sugTarget, d.Reason, snippet: d.PreReadSnippet);
+                    suggestedLib++;
+                    continue;
                 }
-                if (Paths.Same(Path.GetDirectoryName(full)!, targetDir))
+                if (d.Action == "stay" || Paths.Same(Path.GetDirectoryName(full)!, d.TargetDirectory))
                 {
                     skipped++;
                     continue;
                 }
-                var target = Files.FreeTarget(targetDir, Path.GetFileName(full), reserved, out var renamed);
+                var target = Files.FreeTarget(d.TargetDirectory, Path.GetFileName(full), reserved, out var renamed);
                 var sig = Files.Signature(full);
-                var reasonLabel = profile.Flat ? profile.Name : $"{profile.Name} › {Path.GetFileName(targetDir)}（{why}）";
+                var reasonLabel = profile.Flat ? profile.Name : $"{profile.Name} › {Path.GetRelativePath(libRoot, d.TargetDirectory)}（{d.Reason}）";
                 rows.Add(new PlanRow
                 {
                     Source = full, SourceRoot = Path.GetDirectoryName(full), Target = target,
@@ -713,16 +826,26 @@ public sealed class AutomationEngine : IDisposable
                     Conflict = renamed ? "重名，已编号" : null,
                 });
             }
+            if (suggestedLib > 0)
+                OnSuggestionsChanged?.Invoke();
             if (rows.Count == 0)
-                return new BallDropOutcome(0, 0, skipped, 0, $"已在“{profile.Name}”中", null, false);
+            {
+                var emptyMsg = suggestedLib > 0
+                    ? $"{suggestedLib} 个文件未确定子目录，已进入建议中心等待你补充"
+                    : $"已在“{profile.Name}”中";
+                return new BallDropOutcome(0, suggestedLib, skipped, 0, emptyMsg, null, NeedsConfirm: suggestedLib > 0);
+            }
             var record = _exclusive(() => Operations.Organize(new OrganizePlan { Root = libRoot, Rows = rows }, origin: $"悬浮球 · {profile.Name}"))!;
             settings = SettingsStore.Load();
             settings.TouchRecentLibrary(profile.Id);
             SettingsStore.Save(settings);
             var done = record.Items.Where(i => i.Status == OpStatus.Done && i.Target.Length > 0).ToList();
             var destCount = done.Select(i => Path.GetDirectoryName(i.Target) ?? "").Distinct(StringComparer.OrdinalIgnoreCase).Count();
-            return new BallDropOutcome(done.Count, 0, skipped + (rows.Count - done.Count), destCount,
-                $"已归入“{profile.Name}”", record.Id, false);
+            var libSummary = suggestedLib > 0
+                ? $"已归入“{profile.Name}”（{done.Count} 项），另有 {suggestedLib} 项待补充去向"
+                : $"已归入“{profile.Name}”";
+            return new BallDropOutcome(done.Count, suggestedLib, skipped + (rows.Count - done.Count), destCount,
+                libSummary, record.Id, NeedsConfirm: suggestedLib > 0);
         }
 
         // 默认：自动分类投放区（规则 + AI 语义分流）
@@ -748,6 +871,13 @@ public sealed class AutomationEngine : IDisposable
         {
             var decision = ballDecisions[full];
             var sourceDir = Path.GetDirectoryName(full)!;
+            if (decision.Action == "needs_user")
+            {
+                var label = decision.Library is not null ? $"{decision.Library.Name} › 待补充去向" : "待补充去向";
+                Suggestions.UpsertPending(full, decision.ByAi ? "悬浮球 · AI" : "悬浮球", decision.Library?.Id, label, decision.TargetRoot, "", decision.Reason, needsTarget: true, snippet: decision.PreReadSnippet);
+                suggested++;
+                continue;
+            }
             if (decision.Rule is null || decision.Action is "stay" or "suggest")
             {
                 // 没有自动规则命中或 AI 置信度不足：绝不擅自移动，进入建议列表并点亮橙色确认角标
@@ -760,7 +890,7 @@ public sealed class AutomationEngine : IDisposable
                     ? (decision.Library.Flat ? decision.Library.Name : $"{decision.Library.Name} › {Path.GetRelativePath(decision.TargetRoot, decision.TargetDirectory)}")
                     : $"原位置 › {Path.GetFileName(suggestDir)}";
                 var reason = decision.Rule is null ? "未命中自动分流规则，请确认去向" : decision.Reason;
-                Suggestions.UpsertPending(full, decision.ByAi ? "悬浮球 · AI" : "悬浮球", decision.Library?.Id, label, decision.TargetRoot, suggestTarget, reason);
+                Suggestions.UpsertPending(full, decision.ByAi ? "悬浮球 · AI" : "悬浮球", decision.Library?.Id, label, decision.TargetRoot, suggestTarget, reason, snippet: decision.PreReadSnippet);
                 suggested++;
                 continue;
             }
@@ -928,7 +1058,7 @@ public sealed class AutomationEngine : IDisposable
         try
         {
             return [.. new DirectoryInfo(folder).EnumerateFiles()
-                .Where(f => !f.Name.StartsWith('.') && Files.Suffix(f.Name).ToLowerInvariant() is not (".tmp" or ".part" or ".crdownload" or ".opdownload" or ".partial"))];
+                .Where(f => !Files.IsIgnoredSystemOrTemp(f.Name))];
         }
         catch (Exception exception) when (Errors.IsExpected(exception))
         {

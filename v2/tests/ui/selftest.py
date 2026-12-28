@@ -18,8 +18,8 @@ import uuid
 from pathlib import Path
 
 v2 = Path(__file__).resolve().parents[2]
-agent = v2 / 'artifacts' / 'agent' / 'Guixu.Agent.exe'
-app = v2 / 'src' / 'Guixu.App' / 'bin' / 'Release' / 'net10.0-windows10.0.19041.0' / 'win-x64' / 'Guixu.App.exe'
+agent = Path(os.environ['GUIXU_AGENT_EXE']) if os.environ.get('GUIXU_AGENT_EXE') else (v2 / 'artifacts' / 'agent' / 'Guixu.Agent.exe')
+app = Path(os.environ['GUIXU_APP_EXE']) if os.environ.get('GUIXU_APP_EXE') else (v2 / 'src' / 'Guixu.App' / 'bin' / 'Release' / 'net10.0-windows10.0.19041.0' / 'win-x64' / 'Guixu.App.exe')
 theme = sys.argv[1] if len(sys.argv) > 1 else 'light'
 shots = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 

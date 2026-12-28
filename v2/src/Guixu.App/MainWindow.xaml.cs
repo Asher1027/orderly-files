@@ -193,7 +193,7 @@ public sealed partial class MainWindow : Window
         UpdateStatus();
         FileList.Focus(FocusState.Programmatic);
         if (_options.SelfTest is null && _autoStatus is { Settings.OnboardingShown: false })
-            await ShowOnboardingDialogAsync();
+            await StartOnboardingTourAsync();
         if (_options.SelfTest is { } report)
             await SelfTestAsync(report);
     }
@@ -220,7 +220,9 @@ public sealed partial class MainWindow : Window
             RenderOrganizeDrawer(loading: false);
         if (QuickPreviewOpen && _quickEntry is { } previewing)
             _ = OpenQuickPreviewAsync(previewing);
-        if (_page.Length > 0)
+        if (_onboardingActive)
+            _ = RenderOnboardingStepAsync();
+        else if (_page.Length > 0)
             _ = ShowPageAsync(_page);
     }
 
@@ -724,13 +726,38 @@ public sealed partial class MainWindow : Window
 
     private static bool Down(VirtualKey key) => InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
 
-    private bool EditingText => FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox;
+    private bool EditingText => FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox or PasswordBox;
 
-    /// <summary>窗口级快捷键。快速预览和整理面板打开时优先拦截；焦点在输入框里时不抢输入框自己的按键。</summary>
+    /// <summary>窗口级快捷键。新手引导、快速预览和整理面板打开时优先拦截；焦点在输入框里时不抢输入框自己的按键。</summary>
     private async void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
         var ctrl = Down(VirtualKey.Control);
         var alt = e.KeyStatus.IsMenuKeyDown;
+        if (_onboardingActive)
+        {
+            if (e.Key == VirtualKey.Escape)
+            {
+                e.Handled = true;
+                await FinishOnboardingTourAsync(skipped: true);
+                return;
+            }
+            if (!EditingText)
+            {
+                if (e.Key is VirtualKey.Right or VirtualKey.Enter)
+                {
+                    e.Handled = true;
+                    await AdvanceOnboardingStepAsync(+1);
+                    return;
+                }
+                if (e.Key == VirtualKey.Left)
+                {
+                    e.Handled = true;
+                    await AdvanceOnboardingStepAsync(-1);
+                    return;
+                }
+            }
+            return;
+        }
         if (QuickPreviewOpen)
         {
             if (e.Key is VirtualKey.Space or VirtualKey.Escape)
@@ -804,6 +831,8 @@ public sealed partial class MainWindow : Window
     /// <summary>列表里的按键：打开、空格快速预览、删除、重命名、剪贴板、返回上一级。</summary>
     private async void OnListKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (_onboardingActive)
+            return;
         var ctrl = Down(VirtualKey.Control);
         Func<Task>? action = (e.Key, ctrl) switch
         {
@@ -837,6 +866,8 @@ public sealed partial class MainWindow : Window
 
     private async void OnRootPointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (_onboardingActive)
+            return;
         var properties = e.GetCurrentPoint(Root).Properties;
         if (properties.IsXButton1Pressed)
         {

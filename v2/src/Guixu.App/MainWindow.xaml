@@ -160,5 +160,8 @@
                 <ContentPresenter x:Name="QuickPreviewSlot" />
             </Border>
         </Grid>
+
+        <!-- 首次使用聚光灯式新手引导层：四片暗灰遮罩锁定非指导区，仅开放并高亮当前指导按钮，配箭头与文字说明卡片 -->
+        <Canvas x:Name="OnboardingHost" Grid.ColumnSpan="2" Visibility="Collapsed" />
     </Grid>
 </Window>

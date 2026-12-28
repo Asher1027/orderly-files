@@ -83,7 +83,12 @@ public sealed partial class MainWindow
         _tools["saveSmart"] = saveSmart;
         var organize = _ui.Primary("整理此文件夹", Glyph.Wand);
         ToolTipService.SetToolTip(organize, "预览并按类型或月份整理当前文件夹，可撤销");
-        organize.Click += async (_, _) => await OpenOrganizeInPlaceAsync(_folder);
+        organize.Click += async (_, _) =>
+        {
+            if (_onboardingActive && _onboardingStep == 1)
+                await FinishOnboardingTourAsync(skipped: false);
+            await OpenOrganizeInPlaceAsync(_folder);
+        };
         _tools["organize"] = organize;
         var row = Ui.Columns("auto,auto,auto,auto,auto,auto,auto,*,auto,auto,auto,auto,auto", Space1,
             create,
