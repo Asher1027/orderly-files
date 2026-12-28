@@ -8,6 +8,9 @@
 #ifndef OutputDirPath
 #define OutputDirPath "..\..\release\v2.0.0"
 #endif
+#ifndef OutputBaseName
+#define OutputBaseName "Guixu-2.0-Setup-win-x64"
+#endif
 #define MyAppExe "Guixu.App.exe"
 #define MyAgentExe "Guixu.Agent.exe"
 #define MyAppAumid "Guixu.Workstation"
@@ -22,13 +25,14 @@ DefaultDirName={localappdata}\Programs\{#MyAppName}2
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-SetupArchitecture=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 WizardStyle=modern
 SetupIconFile=..\..\assets\guixu.ico
 UninstallDisplayIcon={app}\{#MyAppExe}
 OutputDir={#OutputDirPath}
-OutputBaseFilename=归序-2.0-Setup-v{#MyAppVersion}
+OutputBaseFilename={#OutputBaseName}
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
@@ -38,10 +42,10 @@ SignedUninstaller=yes
 #endif
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "default"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："; Flags: unchecked
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："
 Name: "autostart"; Description: "开机在后台启动归序服务（不弹出主窗口）"; GroupDescription: "附加选项："; Flags: unchecked
 Name: "contextmenu"; Description: "在文件夹右键菜单中添加“用归序打开”"; GroupDescription: "附加选项："; Flags: unchecked
 

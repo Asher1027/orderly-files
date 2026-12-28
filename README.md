@@ -1,171 +1,57 @@
 <div align="center">
-  <img src="assets/guixu-logo.png" alt="归序 Logo" width="104">
+  <img src="assets/guixu-logo.png" alt="归序 Logo" width="96">
 
-  # 归序 · Orderly Files
+  # 归序 2.0 · Orderly Files
 
   **把散乱文件，放回属于它们的位置。**
 
-  一款在 Windows 本地运行的资料管理助手：浏览、搜索、预览、标签收藏、分类整理，随时查看记录并撤销。
+  Windows 本地文件工作台（WinUI 3 + .NET 10 Native AOT 后台服务）：支持目录结构扫描、自然语言与多模态 AI 智能分流、双栏与快速预览、悬浮球拖拽、全操作可撤销。
 
-  [下载安装版](https://github.com/Asherzxh/orderly-files/releases/download/v1.0.0/Orderly-Files-Setup-v1.0.0.exe) · [下载便携版](https://github.com/Asherzxh/orderly-files/releases/download/v1.0.0/Orderly-Files-Portable-v1.0.0.zip) · [使用指南](#使用指南) · [从源码运行](#从源码运行)
+  [下载安装版](https://github.com/Asher1027/orderly-files/releases/download/v2.0.0/Guixu-2.0-Setup-win-x64.exe) · [下载便携版 (ZIP)](https://github.com/Asher1027/orderly-files/releases/download/v2.0.0/Guixu-2.0-Portable-win-x64.zip) · [使用指南](使用指南2.0.md)
 
-  ![平台](https://img.shields.io/badge/platform-Windows%20x64-4067d9?style=flat-square)
-  ![版本](https://img.shields.io/badge/version-1.0.0-8b72df?style=flat-square)
+  ![平台](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-4067d9?style=flat-square)
+  ![版本](https://img.shields.io/badge/version-2.0.0-8b72df?style=flat-square)
   ![许可](https://img.shields.io/badge/license-MIT-24292f?style=flat-square)
 </div>
 
-## 一眼看懂
+## 下载与使用
 
-> **本文档说明**：介绍归序的功能、文件处理边界和运行方式，供用户使用及开发者验证。当前源码版本为 **1.4.0**；顶部固定下载链接指向此前的 1.0.0。本地构建位于 `release/v1.4.0/`。
+前往 [Releases · 归序2.0](https://github.com/Asher1027/orderly-files/releases/tag/v2.0.0) 下载，两个版本均内置运行时，无需额外安装 .NET：
 
-1.2.0 新增 Qt 资料工作台：资料库浏览、名称与属性搜索、图片和文本预览、标签及收藏。保留 1.1.0 的暂停取消、失败重试、单文件撤销、监视排除和中断检查。
-
-1.3.0 增加组合分类条件、场景模板、匹配与重名说明、保留来源层级和预览时调整单个目的地，并突出托管及自动分类入口。
-
-1.4.0 增加自动整理建议、统一暂停、托盘后台运行及离线目标恢复；新来源默认使用建议模式。
-
-归序把查找资料与整理文件放到同一工作台：
-
-| 工作方式 | 适合什么时候 | 做什么 |
+| 版本 | 文件名 | 说明 |
 | --- | --- | --- |
-| **资料浏览与搜索** | 日常查找、查看和打开资料 | 在已添加资料库内按名称、类型、时间、大小、标签或收藏筛选；右侧预览图片和文本。 |
-| **托管归档** | 有一个或多个长期使用的资料库 | 给每个目标文件夹设置自己的分类规则，再把其他位置的文件或文件夹拖进来，自动归档到相应子目录。 |
-| **原位整理** | 只想整理当前杂乱的文件夹 | 在原文件夹内按类型、月份等规则建立分类目录并移动文件。 |
+| **安装版** | `Guixu-2.0-Setup-win-x64.exe` | 双击安装，自动创建开始菜单快捷方式，可选桌面图标、开机自启与右键菜单 |
+| **便携版** | `Guixu-2.0-Portable-win-x64.zip` | 完整解压后双击 `Guixu.App.exe` 即可运行 |
 
-文件处理在本机完成，不需要登录或联网。归序不会上传文件内容。新工作台在整理前提供预览；操作有记录，符合条件时可撤销。经典界面仍保留直接迁移入口。
+## 核心特性
 
-<div align="center">
-  <img src="preview-workbench.png" alt="归序 1.2.0 资料工作台" width="1080">
-  <br><sub>资料库导航、文件清单与预览详情</sub>
-</div>
+- **目录结构扫描与自然语言优先**：添加托管文件夹时自动扫描已有子目录并沿用原有分类结构；支持填写自然语言整理说明，分类前对文档/PDF/Office/压缩包预读内容，对图片启用多模态视觉识别，无法确定去向的文件进入「建议中心」等待确认。
+- **独立「AI 配置」工作台**：在自动化页提供顶层 AI 配置入口，支持 OpenAI Chat Completions、OpenAI Responses API（含 SSE 流式）及本地 Ollama，API Key 使用 Windows DPAPI 本地加密保存。
+- **高效文件浏览与整理**：多标签页、双栏视图、收藏夹与懒加载目录树、标签与智能文件夹、空格键快速预览（Office 独立进程隔离）、批量重命名、精确查重与空间分析。
+- **零静默覆盖与可撤销**：重名自动编号、跨盘移动校验 SHA-256、归序回收区、悬浮球四区投放与全局搜索条（`Alt+S`），所有整理操作均可在时间线中随时 `Ctrl+Z` 撤销。
 
-## 下载与安装
+## 源码结构
 
-请到 [Releases](https://github.com/Asherzxh/orderly-files/releases/latest) 下载，选择一种方式即可：
-
-| 文件 | 用法 | 数据保存位置 |
-| --- | --- | --- |
-| [`Orderly-Files-Setup-v1.0.0.exe`](https://github.com/Asherzxh/orderly-files/releases/download/v1.0.0/Orderly-Files-Setup-v1.0.0.exe) | 双击安装；之后从开始菜单启动，可在 Windows 设置中卸载 | `%LOCALAPPDATA%\GuiyiOrganizer` |
-| [`Orderly-Files-Portable-v1.0.0.zip`](https://github.com/Asherzxh/orderly-files/releases/download/v1.0.0/Orderly-Files-Portable-v1.0.0.zip) | 完整解压，再双击文件夹内的 `归序.exe` | 便携文件夹内的 `用户数据` |
-
-两个版本均面向 **Windows x64**，运行时不需要安装 Python。安装包为离线安装，不会在安装过程中下载组件。当前安装包尚未数字签名，Windows 可能提示“未知发布者”；如需核对下载文件，可比对 Release 附带的 `SHA256.json`。
-
-> 便携版请放在可写入的位置，保留整个文件夹一起移动。不要只从压缩包中打开单个 exe。
-
-## 使用指南
-
-### 1. 添加与查找资料
-
-点击“新增托管文件夹”，选择已有文件夹。添加只建立记录，不会移动文件或创建分类目录。后台建立索引后，可在左侧切换资料库、标签和收藏文件。
-
-搜索框按文件名称查找，支持扩展名、时间、大小筛选及表头排序。每页显示 200 条。外部程序改动文件后，点击“刷新资料库”或按 Ctrl+R；磁盘离线时保留上次索引并提示。
-
-### 2. 预览、标签与收藏
-
-右侧提供图片、文本和属性预览。文本最多读取前 128 KB；PDF、Office 和其他格式可用默认程序打开。本版本不提供全文搜索。
-
-右侧可编辑标签、切换收藏、定位文件和复制路径。多选时标签会统一替换。标签和收藏保存在本机索引中，不写入文件内容。已知的归序迁移与撤销会保持关联；同名替换文件不继承旧标签。
-
-### 3. 收集、整理与恢复
-
-拖入工作区或导入文件，选择归档目标，再点击“预览整理”。取消勾选可排除项目；确认后才移动。任务运行时可暂停或取消，浏览与搜索仍可使用。
-
-“编辑规则”支持类型、扩展名、关键词、修改月份和组合条件，也可应用场景模板。顶部提供原位整理、自动分类 / 监视和操作记录。在记录中可以重试未处理项、撤销整批或单独撤销所选文件。
-
-### 4. 完整说明与经典界面
-
-具体操作、数据保存和限制见 [工作台使用指南](工作台使用指南.md)。运行 `归序.exe --classic` 可启动保留的经典界面；它与工作台共用数据，同一目录只允许一个界面实例运行。
-
-## 经典界面操作
-
-### 1. 建立托管文件夹
-
-在“托管归档”页，把已有文件夹拖到末尾的 **＋ 新增托管** 卡片，或点击 **新增托管 → 选择已有文件夹**。保存后便会建立托管。已有文件不会因添加托管而移动或删除。
-
-每个托管目标都能独立设置子文件夹及分类规则。常用的“文件类型”可以直接使用；打开“高级选项”后，还能新建目标文件夹、批量创建子目录，以及选择下面的分类方式：
-
-| 分类方式 | 示例 |
-| --- | --- |
-| 文件类型 | 文档、图片、视频等，可修改扩展名对应的目录 |
-| 扩展名 | `pdf,docx` → “文档” |
-| 文件名关键词 | `合同,协议` → “合同资料” |
-| 修改月份 | `2026-09,2026-10` → “秋季资料” |
-
-规则由上到下匹配，首个命中生效；未命中的文件进入指定兜底目录。编辑规则不会移动已经归档的文件，取消托管也不会删除文件。
-
-### 2. 导入与迁移
-
-可以把多个文件、多个文件夹，或两者混合拖到托管卡片；也可以拖到 **待分类区**，再选中目标。待分类区下方还有“导入文件”“导入整个文件夹”和“输入路径”入口，重复路径会自动去重。
-
-选择目标后点击 **直接迁移**，即可按该目标的规则分类；如果想先检查目的地，则点击 **查看迁移预览**。可以开启“包含子文件夹”、按扩展名筛选，或在预览中排除个别文件。批量迁移会保留来源文件夹和空目录，不保留其内部层级；文件会按目标分类合并。跨磁盘迁移会先复制并校验，再移除源文件。
-
-### 3. 自动监视与撤销
-
-选中托管目标，点击 **自动监视**，指定另一个来源文件夹。新增监视默认只处理添加之后的新文件；勾选“添加来源时也处理已有文件”后，才会处理原先已有的文件。旧版监视配置保留原有范围，列表会显示“包含已有”或“仅新文件”。软件运行期间仅检查来源的当前层级，可以暂停或移除监视。关闭软件后监视停止，重新打开后继续按保存的设置运行。来源和目标不能相同或相互包含。
-
-在 **操作记录 / 撤销** 中查看每个文件的结果，并将可撤销的迁移恢复到原位置。如果文件在整理后已被修改，或原位置被其他文件占用，归序会保留现有文件并报告原因。撤销是移动恢复，不是文件内容备份。
-
-恢复到监视来源的文件会自动加入该来源的“撤销排除”清单，重启后仍生效。这个排除按文件路径保存；如要让这些路径重新受自动归档处理，在监视列表中选择来源并点击 **解除撤销排除**。首次添加监视时原本已有的文件仍遵循原先选择的范围。
-
-### 4. 任务控制、重试与中断检查
-
-迁移或撤销运行时，顶部会显示进度及 **暂停 / 继续**、**取消任务**。这两个操作在当前文件完成后生效，避免留下未校验的大文件。取消自动归档任务时，会同时暂停该来源的监视，防止下一轮再次处理。
-
-操作记录显示任务状态。打开明细，多选文件后可点击 **撤销选中文件** 或 **重试选中文件**；也可从任务列表重试所有未处理项。重试沿用原目的地，源文件发生变化或目标已有同名文件时仍会停止该项，不覆盖文件。原任务记录会保留，重试产生新记录。
-
-预览中的 **查看跳过项** 显示隐藏文件、临时文件、筛选排除等逐项原因。执行后的明细也保留这些信息。
-
-软件启动时会检查未完成的记录，也可点击 **检查未完成**。能明确判断已迁移或已恢复的项目会更新状态；原文件保留且尚未迁移的项目可重试。如果两处均有文件、内容有变化或磁盘不可用，记录会标记“需核对”，保留现有文件。恢复磁盘连接或核对两处位置后，可再次检查。
-
-### 5. 原位整理
-
-切换到 **原位整理**，选择文件夹和整理方式，生成预览并确认。支持按文件类型、修改月份，或两者组合整理。原位整理默认只扫描所选文件夹的当前层级，不会递归处理子文件夹。
-
-## 文件安全与边界
-
-- 重名文件自动编号；预览后新出现的同名目标不会被覆盖。
-- 如果源文件在预览后改变了大小、修改时间或文件身份，本次操作会跳过它。
-- 默认跳过文件链接、以点开头的文件名，以及 `.tmp`、`.part`、`.crdownload` 等临时下载文件。
-- 设置、待分类清单和撤销记录保存在本机；便携版的这些数据可随整个文件夹一起移动。
-- 配置写入保留上次有效的副本。主配置损坏时会尝试读取副本并提示，损坏的原内容在后续保存时另行保留。
-- 1.1.0 使用 SQLite 保存新任务记录，自动导入旧 JSON 记录并保留原文件。旧版不能读取新增的 SQLite 撤销记录，回退前请保留完整用户数据目录。
-- 请勿用它整理系统目录、软件安装目录，或依赖固定相对路径的代码项目。
-
-## 从源码运行
-
-需要 Windows、Python 3.11+。新工作台使用 PySide6-Essentials 和 Pillow；经典界面使用 Tk 与仓库内的 tkinterdnd2。
-
-```powershell
-git clone https://github.com/Asherzxh/orderly-files.git
-cd orderly-files
-python -m pip install -r requirements.txt
-python entry.py
+```text
+v2/
+├── Guixu.slnx
+├── Directory.Build.props
+├── packaging/                 # Inno Setup 安装脚本与打包脚本
+└── src/
+    ├── Guixu.Core/            # 文件操作引擎、托管库、结构扫描、自然语言与多模态 AI 路由
+    ├── Guixu.Ipc/             # 命名管道 IPC 协议与后台服务端
+    ├── Guixu.Agent/           # Native AOT 后台常驻服务、托盘、悬浮球与全局热键
+    ├── Guixu.App/             # WinUI 3 主工作台、聚光灯新手引导与快速搜索条
+    └── Guixu.PreviewHost/     # Native AOT 独立隔离预览宿主
 ```
 
-也可以双击 `启动归序.bat`，它优先使用项目的 `.build-venv` 环境。运行 `python entry.py --classic` 或 `python app.py` 可使用经典界面。
+## 从源码构建
 
-运行自动测试：
+需要 Windows 10/11 x64 与 .NET 10 SDK：
 
 ```powershell
-python -m unittest discover -s . -p 'test_*.py' -v
+dotnet build v2/Guixu.slnx -c Release
+dotnet publish v2/src/Guixu.Agent/Guixu.Agent.csproj -c Release -o v2/artifacts/agent
+dotnet publish v2/src/Guixu.PreviewHost/Guixu.PreviewHost.csproj -c Release -o v2/artifacts/preview-host
+dotnet publish v2/src/Guixu.App/Guixu.App.csproj -c Release -r win-x64 --self-contained true -o v2/artifacts/app
 ```
-
-`测试/` 目录有可重新生成的手工测试材料和场景说明。`python smoke_ui.py` 可做界面与拖拽组件的基础检查。
-
-`python smoke_upgrade_ui.py` 使用临时文件检查新增的暂停取消按钮、选中项撤销与重试、监视排除和启动恢复。
-
-`python smoke_workbench.py` 检查新工作台的实际控件、拖拽、后台整理期间搜索、标签收藏、自动监视及重启。`python benchmark_catalog.py` 使用临时生成的一万个小文本文件测量索引与名称查询。
-
-### 重新构建 Windows 发布版
-
-在隔离环境中安装 `requirements.txt`、`pyinstaller==6.22.3` 与 `Pillow==12.3.0`，将 Inno Setup 7 的 `ISCC.exe` 放在 `build/tools/inno/`，然后执行 `python build_release.py`。构建脚本打包程序，检查实际可执行文件的搜索、预览、迁移撤销与标签关联，再生成安装包、ZIP 和 SHA-256 摘要。Qt 许可与归属缓存位于 `third_party/qt-notices/`。
-
-`build/` 与 `release/` 是本地构建产物，不提交到源码仓库；公开发布文件见 [Releases](https://github.com/Asherzxh/orderly-files/releases)。
-
-版本由 `version.py` 统一指定。本地新构建保存到 `release/v<版本号>/`，不会覆盖旧版本发布文件。
-
-## 开源许可
-
-自研源码以 [MIT License](LICENSE) 发布。Python、Qt / PySide6、Pillow、PyInstaller 和 tkinterdnd2 保留各自的许可证。随包“第三方许可”提供许可正文、组件归属和对应源码地址；Qt 材料也见 [第三方说明](third_party/qt-notices/README.md)。`vendor/` 与 `third_party/` 不属于自研代码。
-
-<sub>Orderly Files is a local Windows workspace for browsing, searching, previewing and organizing files, with local tags, favorites, operation history and undo.</sub>
