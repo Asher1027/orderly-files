@@ -58,4 +58,4 @@ dotnet publish v2/src/Guixu.App/Guixu.App.csproj -c Release -r win-x64 --self-co
 
 ## 致谢
 
-本项目由 Google Gemini 协助开发与完善。
+本项目由 [Google Gemini](https://github.com/apps/gemini-code-assist) 协助开发与完善。
