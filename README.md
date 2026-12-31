@@ -7,27 +7,27 @@
 
   Windows 本地文件工作台（WinUI 3 + .NET 10 Native AOT 后台服务）：支持目录结构扫描、自然语言与多模态 AI 智能分流、双栏与快速预览、悬浮球拖拽、全操作可撤销。
 
-  [下载安装版](https://github.com/Asher1027/orderly-files/releases/download/v2.0.0/Guixu-2.0-Setup-win-x64.exe) · [下载便携版 (ZIP)](https://github.com/Asher1027/orderly-files/releases/download/v2.0.0/Guixu-2.0-Portable-win-x64.zip) · [使用指南](使用指南2.0.md)
+  [下载安装版](https://github.com/Asher1027/orderly-files/releases/download/v2.0.1/Guixu-2.0.1-Setup-win-x64.exe) · [下载便携版 (ZIP)](https://github.com/Asher1027/orderly-files/releases/download/v2.0.1/Guixu-2.0.1-Portable-win-x64.zip) · [使用指南](使用指南2.0.md)
 
   ![平台](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-4067d9?style=flat-square)
-  ![版本](https://img.shields.io/badge/version-2.0.0-8b72df?style=flat-square)
+  ![版本](https://img.shields.io/badge/version-2.0.1-8b72df?style=flat-square)
   ![许可](https://img.shields.io/badge/license-MIT-24292f?style=flat-square)
 </div>
 
 ## 下载与使用
 
-前往 [Releases · 归序2.0](https://github.com/Asher1027/orderly-files/releases/tag/v2.0.0) 下载，两个版本均内置运行时，无需额外安装 .NET：
+前往 [Releases · 归序 2.0.1](https://github.com/Asher1027/orderly-files/releases/tag/v2.0.1) 下载，两个版本均内置运行时，无需额外安装 .NET：
 
 | 版本 | 文件名 | 说明 |
 | --- | --- | --- |
-| **安装版** | `Guixu-2.0-Setup-win-x64.exe` | 双击安装，自动创建开始菜单快捷方式，可选桌面图标、开机自启与右键菜单 |
-| **便携版** | `Guixu-2.0-Portable-win-x64.zip` | 完整解压后双击 `Guixu.App.exe` 即可运行 |
+| **安装版** | `Guixu-2.0.1-Setup-win-x64.exe` | 双击安装，自动创建开始菜单快捷方式，可选桌面图标、开机自启与右键菜单 |
+| **便携版** | `Guixu-2.0.1-Portable-win-x64.zip` | 完整解压后双击 `Guixu.App.exe` 即可运行 |
 
 ## 核心特性
 
 - **目录结构扫描与自然语言优先**：添加托管文件夹时自动扫描已有子目录并沿用原有分类结构；支持填写自然语言整理说明，分类前对文档/PDF/Office/压缩包预读内容，对图片启用多模态视觉识别，无法确定去向的文件进入「建议中心」等待确认。
 - **独立「AI 配置」工作台**：在自动化页提供顶层 AI 配置入口，支持 OpenAI Chat Completions、OpenAI Responses API（含 SSE 流式）及本地 Ollama，API Key 使用 Windows DPAPI 本地加密保存。
-- **高效文件浏览与整理**：多标签页、双栏视图、收藏夹与懒加载目录树、标签与智能文件夹、空格键快速预览（Office 独立进程隔离）、批量重命名、精确查重与空间分析。
+- **高效文件浏览与整理**：多窗口独立浏览、多标签页、双栏视图、收藏夹与懒加载目录树、标签与智能文件夹、空格键快速预览（Office 独立进程隔离）、批量重命名、精确查重与空间分析。
 - **零静默覆盖与可撤销**：重名自动编号、跨盘移动校验 SHA-256、归序回收区、悬浮球四区投放与全局搜索条（`Alt+S`），所有整理操作均可在时间线中随时 `Ctrl+Z` 撤销。
 
 ## 源码结构
