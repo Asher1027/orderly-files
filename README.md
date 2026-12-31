@@ -5,7 +5,7 @@
 
   **把散乱文件，放回属于它们的位置。**
 
-  Windows 本地文件工作台（WinUI 3 + .NET 10 Native AOT 后台服务）：支持目录结构扫描、自然语言与多模态 AI 智能分流、双栏与快速预览、悬浮球拖拽、全操作可撤销。
+  Windows 本地文件工作台（WinUI 3 + .NET 10 Native AOT 后台服务）：支持目录结构扫描、自然语言与多模态 AI 智能分流、多窗口双栏与快速预览、悬浮球拖拽、全操作可撤销。
 
   [下载安装版](https://github.com/Asher1027/orderly-files/releases/download/v2.0.1/Guixu-2.0.1-Setup-win-x64.exe) · [下载便携版 (ZIP)](https://github.com/Asher1027/orderly-files/releases/download/v2.0.1/Guixu-2.0.1-Portable-win-x64.zip) · [使用指南](使用指南2.0.md)
 
