@@ -113,11 +113,7 @@ public sealed partial class SearchWindow : Window
         () => [.. _items.Where(i => !i.IsCommand).Select(i => i.ToEntry())],
         SelectByEntry,
         OpenEntryDefaultAsync,
-        async folder =>
-        {
-            Dismiss();
-            await _openMain(folder, null, null);
-        },
+        async folder => await OpenMainAndDismissAsync(folder, null, null),
         OnPreviewClosed);
 
     private void ApplyTheme()
@@ -492,7 +488,7 @@ public sealed partial class SearchWindow : Window
             e.Handled = true;
             Dismiss();
         }
-        else if (e.Key == VirtualKey.Space && FocusManager.GetFocusedElement(Root.XamlRoot) is not TextBox)
+        else if (e.Key == VirtualKey.Space && !IsFocusInTextBox())
         {
             if (SelectedItem() is { IsCommand: false } item)
             {
@@ -500,7 +496,7 @@ public sealed partial class SearchWindow : Window
                 await OpenItemPreviewAsync(item);
             }
         }
-        else if (e.Key == VirtualKey.Enter && FocusManager.GetFocusedElement(Root.XamlRoot) is not TextBox)
+        else if (e.Key == VirtualKey.Enter && !IsFocusInTextBox())
         {
             e.Handled = true;
             await ExecuteSelectedAsync(locateInMain: ctrl);
@@ -515,9 +511,11 @@ public sealed partial class SearchWindow : Window
         }
     }
 
+    private bool IsFocusInTextBox() => Root.XamlRoot is { } xamlRoot && FocusManager.GetFocusedElement(xamlRoot) is TextBox;
+
     private void OnResultSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (FocusManager.GetFocusedElement(Root.XamlRoot) is not TextBox)
+        if (!IsFocusInTextBox())
             _navigatingList = true;
     }
 
@@ -600,6 +598,21 @@ public sealed partial class SearchWindow : Window
         return item.Path;
     }
 
+    private async Task OpenMainAndDismissAsync(string? folder, string? page, string? selectPath)
+    {
+        var previous = _suppressAutoHide;
+        _suppressAutoHide = true;
+        try
+        {
+            await _openMain(folder, page, selectPath);
+        }
+        finally
+        {
+            _suppressAutoHide = previous;
+        }
+        Dismiss();
+    }
+
     internal async Task<string?> ExecuteSelectedAsync(bool locateInMain = false)
     {
         var item = SelectedItem();
@@ -613,8 +626,13 @@ public sealed partial class SearchWindow : Window
         if (locateInMain)
         {
             var folder = item.IsFolder ? (Path.GetDirectoryName(item.Path) ?? item.Path) : (Path.GetDirectoryName(item.Path) ?? "");
-            Dismiss();
-            await _openMain(folder, null, item.Path);
+            await OpenMainAndDismissAsync(folder, null, item.Path);
+            return item.Path;
+        }
+
+        if (item.IsFolder)
+        {
+            await OpenMainAndDismissAsync(item.Path, null, null);
             return item.Path;
         }
 
@@ -627,8 +645,7 @@ public sealed partial class SearchWindow : Window
     {
         if (entry.IsFolder)
         {
-            Dismiss();
-            await _openMain(entry.Path, null, null);
+            await OpenMainAndDismissAsync(entry.Path, null, null);
             return;
         }
         if (_options.SelfTest is not null)
@@ -683,28 +700,23 @@ public sealed partial class SearchWindow : Window
                     return bMsg;
 
                 case "open_recycle":
-                    Dismiss();
-                    await _openMain(null, "recycle", null);
+                    await OpenMainAndDismissAsync(null, "recycle", null);
                     return "recycle";
 
                 case "open_suggestions":
-                    Dismiss();
-                    await _openMain(null, "automation", null);
+                    await OpenMainAndDismissAsync(null, "automation", null);
                     return "automation";
 
                 case "open_timeline":
-                    Dismiss();
-                    await _openMain(null, "timeline", null);
+                    await OpenMainAndDismissAsync(null, "timeline", null);
                     return "timeline";
 
                 case "open_settings":
-                    Dismiss();
-                    await _openMain(null, "settings", null);
+                    await OpenMainAndDismissAsync(null, "settings", null);
                     return "settings";
 
                 default:
-                    Dismiss();
-                    await _openMain(null, null, null);
+                    await OpenMainAndDismissAsync(null, null, null);
                     return "main";
             }
         }

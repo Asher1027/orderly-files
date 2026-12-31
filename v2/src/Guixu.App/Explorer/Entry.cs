@@ -103,6 +103,8 @@ public static class FileKinds
     /// <summary>换主题时调用：之后创建的画刷用新主题的颜色。必须在界面线程上。</summary>
     public static void Use(Ui ui)
     {
+        if (ReferenceEquals(_ui?.P, ui.P))
+            return;
         _ui = ui;
         Brushes.Clear();
     }

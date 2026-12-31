@@ -206,6 +206,11 @@ using (instance)
 
     void OpenUiFromAgent(string? extraArgs)
     {
+        if (string.Equals(extraArgs, "--new-window", StringComparison.Ordinal))
+        {
+            NotificationSender.ActivateUi("__new_window__", "", "--new-window");
+            return;
+        }
         string? page = null;
         if (extraArgs is not null && extraArgs.StartsWith("--page ", StringComparison.Ordinal))
             page = extraArgs["--page ".Length..].Trim();

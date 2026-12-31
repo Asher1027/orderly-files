@@ -114,6 +114,11 @@ public sealed partial class MainWindow
                     await CloseTabAsync(index);
                 }
             };
+            chip.RightTapped += (_, e) =>
+            {
+                e.Handled = true;
+                TabContextMenu(index).ShowAt(chip, e.GetPosition(chip));
+            };
             TabStrip.Children.Add(chip);
         }
         var add = _ui.IconButton(Glyph.Add);
@@ -122,6 +127,45 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(add, "新建标签页（Ctrl+T）");
         add.Click += async (_, _) => await NewTabAsync();
         NewTabSlot.Content = add;
+
+        var newWin = _ui.Subtle("新建窗口", Glyph.NewWindow);
+        newWin.MinHeight = 28;
+        newWin.Padding = new Thickness(Space2, 3, Space2, 3);
+        ToolTipService.SetToolTip(newWin, "新建独立窗口（Ctrl+N）");
+        newWin.Click += async (_, _) => await OpenNewWindowAsync();
+        NewWindowSlot.Content = newWin;
+    }
+
+    private MenuFlyout TabContextMenu(int index)
+    {
+        var menu = new MenuFlyout();
+        if (index < 0 || index >= _tabs.Count)
+            return menu;
+        SyncActiveTab();
+        var target = _tabs[index].Current;
+        var openNew = new MenuFlyoutItem { Text = "在新窗口中打开", Icon = new FontIcon { Glyph = Glyph.NewWindow } };
+        openNew.Click += async (_, _) => await OpenNewWindowAsync(target);
+        menu.Items.Add(openNew);
+        if (_tabs.Count > 1)
+        {
+            var moveNew = new MenuFlyoutItem { Text = "移到新窗口", Icon = new FontIcon { Glyph = Glyph.Forward } };
+            moveNew.Click += async (_, _) =>
+            {
+                await OpenNewWindowAsync(target);
+                await CloseTabAsync(index);
+            };
+            menu.Items.Add(moveNew);
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var closeItem = new MenuFlyoutItem
+            {
+                Text = "关闭标签页",
+                Icon = new FontIcon { Glyph = Glyph.Cancel },
+                KeyboardAcceleratorTextOverride = "Ctrl+W",
+            };
+            closeItem.Click += async (_, _) => await CloseTabAsync(index);
+            menu.Items.Add(closeItem);
+        }
+        return menu;
     }
 
     private static bool HasAncestor<T>(DependencyObject node, DependencyObject stop) where T : DependencyObject
@@ -145,12 +189,18 @@ public sealed partial class MainWindow
 
     private async Task OpenInitialTabsAsync()
     {
-        // 命令行指定了打开位置、搜索或自检时，直接开单个标签页，不恢复上次会话。
-        if (_options.Open is not null || _options.Search is not null || _options.SelfTest is not null)
+        // 新开辅助窗口、命令行指定了打开位置/搜索或自检时，直接开单个标签页，不恢复上次会话。
+        if (!_launch.RestoreSavedTabs || _options.Open is not null || _options.Search is not null || _options.SelfTest is not null)
         {
-            var initial = _options.Search is { } query
-                ? new Location(null, query)
-                : new Location(_options.Open ?? DefaultLocation().Folder!, null);
+            var initial = _launch.Tag is { Length: > 0 } launchTag
+                ? new Location(null, null, launchTag)
+                : _launch.Query is { Length: > 0 } launchQuery
+                    ? new Location(null, launchQuery, SearchScope: _launch.SearchScope)
+                    : _launch.Folder is { Length: > 0 } launchFolder
+                        ? new Location(launchFolder, null)
+                        : _options.Search is { } query
+                            ? new Location(null, query)
+                            : new Location(_options.Open ?? DefaultLocation().Folder!, null);
             _tabs.Clear();
             _tabs.Add(new TabStateItem { Current = initial });
             _activeTab = 0;
@@ -267,9 +317,13 @@ public sealed partial class MainWindow
         return SwitchTabAsync(next);
     }
 
-    private async Task SaveTabsAsync()
+    internal void PersistTabsSnapshot() => _ = SaveTabsAsync(force: true);
+
+    private async Task SaveTabsAsync(bool force = false)
     {
         if (!_tabsLoaded || _tabs.Count == 0)
+            return;
+        if (!force && !App.Current.ShouldPersistTabs(this))
             return;
         SyncActiveTab();
         var payload = new TabStateDto

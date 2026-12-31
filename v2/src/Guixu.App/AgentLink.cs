@@ -14,17 +14,24 @@ public sealed class AgentLink(string pipeName, string? agentPath, string startAr
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private AgentClient? _client;
+    private volatile bool _disposed;
 
     /// <summary>发一个请求。连不上后台服务时返回带说明的失败响应，不抛异常。</summary>
     public async Task<IpcMessage> SendAsync(string method, JsonElement? payload = null)
     {
+        if (_disposed)
+            return Failure(method, "窗口已关闭。");
         await _gate.WaitAsync();
         try
         {
+            if (_disposed)
+                return Failure(method, "窗口已关闭。");
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
+                    if (_disposed)
+                        return Failure(method, "窗口已关闭。");
                     _client ??= await ConnectOrStartAsync();
                     return await _client.SendAsync(method, payload);
                 }
@@ -33,7 +40,7 @@ public sealed class AgentLink(string pipeName, string? agentPath, string startAr
                     await DropAsync();
                     // 后台服务重启过，旧连接失效：只读请求换个连接再试一次。
                     // 改动类请求不重发：它可能已经执行了，只是回复没送到。
-                    if (attempt > 0 || OpMethods.IsMutation(method))
+                    if (_disposed || attempt > 0 || OpMethods.IsMutation(method))
                         return Failure(method, OpMethods.IsMutation(method)
                             ? "与后台服务的连接断开了，这次操作的结果请在时间线里查看。"
                             : "与后台服务的连接断开了。");
@@ -88,6 +95,7 @@ public sealed class AgentLink(string pipeName, string? agentPath, string startAr
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         await _gate.WaitAsync();
         try
         {

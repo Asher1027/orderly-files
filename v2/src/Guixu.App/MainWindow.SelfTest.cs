@@ -294,6 +294,53 @@ public sealed partial class MainWindow
             return _tabs.Count == 1 && Same(_folder, root) ? null : $"关闭标签页后数量 {_tabs.Count}";
         });
 
+        await Step("多窗口：同时多开、各自独立浏览文件夹与关窗不误停服务", async () =>
+        {
+            // 校验外部多开/唤起协议：裸启动、--open、--new-window 走新建窗口；单独 --page 走复用唤起。
+            var barePayload = App.BuildActivationPayload(SpikeOptions.Parse(["Guixu.App.exe"]));
+            var openPayload = App.BuildActivationPayload(SpikeOptions.Parse(["Guixu.App.exe", "--open", root]));
+            var newWinPayload = App.BuildActivationPayload(SpikeOptions.Parse(["Guixu.App.exe", "--new-window"]));
+            var pagePayload = App.BuildActivationPayload(SpikeOptions.Parse(["Guixu.App.exe", "--page", "automation"]));
+            if (!barePayload.StartsWith("__new_window__\n", StringComparison.Ordinal)
+                || openPayload != $"__new_window__\n{root}\n"
+                || !newWinPayload.StartsWith("__new_window__\n", StringComparison.Ordinal)
+                || pagePayload != "\nautomation")
+                return $"激活协议编码异常：bare={barePayload}, open={openPayload}, page={pagePayload}";
+
+            var sub = Path.Combine(root, "子文件夹");
+            var project = Path.Combine(root, "项目资料");
+            var second = await OpenNewWindowAsync(new Location(sub, null));
+            try
+            {
+                if (App.Current.MainWindowCount != 2)
+                    return $"打开新窗口后窗口数量应为 2，实际 {App.Current.MainWindowCount}";
+                var loaded = await Eventually(() => second.IsLoadedForTest && Same(second.CurrentFolderForTest, sub), 5000);
+                if (!loaded || !second.EntriesForTest.Any(e => e.Name == "b.txt"))
+                    return $"第二窗口未正确加载子文件夹：{second.CurrentFolderForTest}";
+                if (!Same(_folder, root))
+                    return $"打开第二窗口影响了原窗口目录：{_folder}";
+
+                await second.HandleExternalActivationAsync(project, null);
+                if (!Same(second.CurrentFolderForTest, project) || !Same(_folder, root))
+                    return $"两窗口目录未保持独立：主={_folder}，副={second.CurrentFolderForTest}";
+
+                var (savedTabs, _) = await _agent.CallAsync(Guixu.Ipc.SessionMethods.TabsGet, null, Guixu.Ipc.IpcJson.Default.TabStateDto);
+                if (savedTabs is null || savedTabs.Tabs.Count != 1 || !Same(savedTabs.Tabs[0].Folder, root))
+                    return $"辅助窗口不应覆盖主窗口标签会话：{savedTabs?.Tabs.FirstOrDefault()?.Folder}";
+            }
+            finally
+            {
+                second.Close();
+            }
+
+            var closed = await Eventually(() => App.Current.MainWindowCount == 1, 3000);
+            if (!closed)
+                return $"关闭辅助窗口后窗口数量未恢复为 1：{App.Current.MainWindowCount}";
+            var (pingAfter, pingErr) = await _agent.CallAsync(Guixu.Ipc.Methods.Ping, null, Guixu.Ipc.IpcJson.Default.PingReply);
+            return pingAfter is not null && Same(_folder, root)
+                ? null : $"关闭辅助窗口后主窗口或后台服务异常：{pingErr}";
+        });
+
         var stage2LibDir = Path.Combine(Path.GetDirectoryName(root)!, "办公票据库");
         var stage2DlDir = Path.Combine(Path.GetDirectoryName(root)!, "模拟下载");
         Directory.CreateDirectory(stage2LibDir);

@@ -233,6 +233,9 @@ public sealed partial class MainWindow
         var openTab = new MenuFlyoutItem { Text = "在新标签页中打开", Icon = new FontIcon { Glyph = Glyph.Add } };
         openTab.Click += async (_, _) => await NewTabAsync(new Location(null, smart.Query, SearchScope: smart.ScopeFolder));
         menu.Items.Add(openTab);
+        var openWin = new MenuFlyoutItem { Text = "在新窗口中打开", Icon = new FontIcon { Glyph = Glyph.NewWindow } };
+        openWin.Click += async (_, _) => await OpenNewWindowAsync(new Location(null, smart.Query, SearchScope: smart.ScopeFolder));
+        menu.Items.Add(openWin);
         var remove = new MenuFlyoutItem { Text = "删除智能文件夹", Icon = new FontIcon { Glyph = Glyph.Delete } };
         remove.Click += async (_, _) =>
         {
@@ -366,6 +369,11 @@ public sealed partial class MainWindow
                 var item = _ui.SidebarItem(Glyph.Library, library.Name, selected, iconColor: tones[i % tones.Length]);
                 ToolTipService.SetToolTip(item, $"{library.Path}（{library.Standard}；可拖入文件按规则整理）");
                 var visual = Clickable(item, () => NavigateAsync(new Location(library.Path, null)), null, new Location(library.Path, null));
+                visual.RightTapped += (_, args) =>
+                {
+                    args.Handled = true;
+                    LibraryContextMenu(library).ShowAt(visual, args.GetPosition(visual));
+                };
                 AttachLibraryDropTarget(visual, library);
                 SidebarTop.Children.Add(visual);
             }
@@ -545,6 +553,7 @@ public sealed partial class MainWindow
         else
         {
             Add("在新标签页中打开", Glyph.Add, () => NewTabAsync(new Location(favorite.Path, null)));
+            Add("在新窗口中打开", Glyph.NewWindow, () => OpenNewWindowAsync(new Location(favorite.Path, null)));
             Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(favorite.Path));
         }
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -565,11 +574,24 @@ public sealed partial class MainWindow
             menu.Items.Add(item);
         }
         Add("在新标签页中打开", Glyph.Add, () => NewTabAsync(new Location(folder, null)));
+        Add("在新窗口中打开", Glyph.NewWindow, () => OpenNewWindowAsync(new Location(folder, null)));
         if (IsFavorite(folder))
             Add("从收藏夹移除", Glyph.Cancel, () => UnpinFavoriteAsync(folder));
         else
             Add("固定到收藏夹", Glyph.Pin, () => PinFavoriteAsync(folder));
         Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(folder));
+        return menu;
+    }
+
+    private MenuFlyout LibraryContextMenu(LibraryDto library)
+    {
+        var menu = new MenuFlyout();
+        var openTab = new MenuFlyoutItem { Text = "在新标签页中打开", Icon = new FontIcon { Glyph = Glyph.Add } };
+        openTab.Click += async (_, _) => await NewTabAsync(new Location(library.Path, null));
+        menu.Items.Add(openTab);
+        var openWin = new MenuFlyoutItem { Text = "在新窗口中打开", Icon = new FontIcon { Glyph = Glyph.NewWindow } };
+        openWin.Click += async (_, _) => await OpenNewWindowAsync(new Location(library.Path, null));
+        menu.Items.Add(openWin);
         return menu;
     }
 
@@ -579,6 +601,9 @@ public sealed partial class MainWindow
         var openTab = new MenuFlyoutItem { Text = "在新标签页中打开", Icon = new FontIcon { Glyph = Glyph.Add } };
         openTab.Click += async (_, _) => await NewTabAsync(new Location(null, null, tag));
         menu.Items.Add(openTab);
+        var openWin = new MenuFlyoutItem { Text = "在新窗口中打开", Icon = new FontIcon { Glyph = Glyph.NewWindow } };
+        openWin.Click += async (_, _) => await OpenNewWindowAsync(new Location(null, null, tag));
+        menu.Items.Add(openWin);
         var rename = new MenuFlyoutItem { Text = "重命名标签…", Icon = new FontIcon { Glyph = Glyph.Rename } };
         rename.Click += async (_, _) => await RenameTagDialogAsync(tag);
         menu.Items.Add(rename);
@@ -653,5 +678,72 @@ public sealed partial class MainWindow
         if (dropTarget is not null)
             AttachDropTarget(visual, dropTarget);
         return visual;
+    }
+
+    /// <summary>多窗口切换焦点时，仅在数据确实有变化时重建一次侧栏，避免无意义的滚动条跳动。</summary>
+    private async Task SyncCrossWindowSidebarAsync()
+    {
+        if (_closed)
+            return;
+        var changed = false;
+        var (favReply, _) = await _agent.CallAsync(PlaceMethods.List, null, IpcJson.Default.PlacesReply);
+        if (_closed)
+            return;
+        if (favReply is not null)
+        {
+            var nextFav = favReply.Items;
+            if (!nextFav.Select(x => (x.Path, x.Missing)).SequenceEqual(_favorites.Select(x => (x.Path, x.Missing))))
+            {
+                _favorites = nextFav;
+                changed = true;
+            }
+        }
+        var (libReply, _) = await _agent.CallAsync(OrganizeMethods.Libraries, null, IpcJson.Default.LibrariesReply);
+        if (_closed)
+            return;
+        if (libReply is not null)
+        {
+            var nextLib = libReply.Libraries;
+            if (!nextLib.Select(x => (x.Id, x.Name, x.Path)).SequenceEqual(_libraries.Select(x => (x.Id, x.Name, x.Path))))
+            {
+                _libraries = nextLib;
+                changed = true;
+            }
+        }
+        var (smartReply, _) = await _agent.CallAsync(SmartMethods.List, null, IpcJson.Default.SmartFoldersReply);
+        if (_closed)
+            return;
+        if (smartReply is not null)
+        {
+            var nextSmart = smartReply.Items;
+            if (!nextSmart.Select(x => (x.Id, x.Name, x.Query, x.ScopeFolder)).SequenceEqual(_smartFolders.Select(x => (x.Id, x.Name, x.Query, x.ScopeFolder))))
+            {
+                _smartFolders = nextSmart;
+                changed = true;
+            }
+        }
+        var (tagReply, _) = await _agent.CallAsync(TagMethods.Summary, null, IpcJson.Default.TagSummaryReply);
+        if (_closed)
+            return;
+        if (tagReply is not null)
+        {
+            var nextTags = tagReply.Tags;
+            if (!nextTags.Select(x => (x.Tag, x.Count)).SequenceEqual(_tagSummary.Select(x => (x.Tag, x.Count))))
+            {
+                _tagSummary = nextTags;
+                changed = true;
+            }
+        }
+        var (recycleReply, _) = await _agent.CallAsync(OpMethods.RecycleList, null, IpcJson.Default.RecycleReply);
+        if (_closed)
+            return;
+        var nextBytes = recycleReply?.TotalSize ?? -1;
+        if (nextBytes != _recycleBytes)
+        {
+            _recycleBytes = nextBytes;
+            changed = true;
+        }
+        if (changed && !_closed)
+            BuildSidebar();
     }
 }

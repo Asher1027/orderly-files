@@ -85,6 +85,17 @@ internal sealed class QuickPreviewPresenter(
         onClosed?.Invoke();
     }
 
+    /// <summary>窗口销毁阶段的安全清理：只释放媒体与状态，不触碰已失效的 AppWindow 或焦点。</summary>
+    public void DisposeForWindowClose()
+    {
+        _version++;
+        _entry = null;
+        _pdf = null;
+        ReleaseMedia();
+        _kind = "";
+        _pinnedTopmost = false;
+    }
+
     private void ReleaseMedia()
     {
         if (_mediaPlayer is null)
@@ -995,6 +1006,8 @@ public sealed partial class MainWindow
     }
 
     private void CloseQuickPreview() => QuickPresenter.Close();
+
+    private void DisposeQuickPreviewOnClose() => _quickPresenter?.DisposeForWindowClose();
 
     private void OnQuickPreviewScrimTapped(object sender, TappedRoutedEventArgs e) => CloseQuickPreview();
 

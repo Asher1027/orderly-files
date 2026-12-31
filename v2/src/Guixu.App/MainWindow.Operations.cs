@@ -527,6 +527,7 @@ public sealed partial class MainWindow
                 if (selected[0].IsFolder)
                 {
                     Add("在新标签页中打开", Glyph.Add, () => NewTabAsync(new Location(selected[0].Path, null)));
+                    Add("在新窗口中打开", Glyph.NewWindow, () => OpenNewWindowAsync(new Location(selected[0].Path, null)));
                     if (IsFavorite(selected[0].Path))
                         Add("从收藏夹移除", Glyph.Cancel, () => UnpinFavoriteAsync(selected[0].Path));
                     else
@@ -580,6 +581,7 @@ public sealed partial class MainWindow
             }
             Separator();
             Add("刷新", Glyph.Refresh, RefreshAsync, "F5");
+            Add("在新窗口中打开", Glyph.NewWindow, () => OpenNewWindowAsync(), "Ctrl+N", enabled: _folder.Length > 0);
             Add("在资源管理器中打开", Glyph.Folder, () =>
             {
                 Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_folder}\"") { UseShellExecute = true })?.Dispose();

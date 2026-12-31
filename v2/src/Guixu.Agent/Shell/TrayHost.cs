@@ -26,6 +26,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
     private const int CmdToggleBall = 1005;
     private const int CmdExit = 1006;
     private const int CmdSearch = 1007;
+    private const int CmdNewWindow = 1008;
 
     private static TrayHost? _instance;
 
@@ -158,6 +159,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
             var paused = _isPaused();
             var ball = _isBallVisible();
             AppendMenu(menu, MfString, CmdOpen, "打开归序工作台");
+            AppendMenu(menu, MfString, CmdNewWindow, "新建窗口");
             AppendMenu(menu, MfString, CmdSearch, "全局快速搜索");
             AppendMenu(menu, MfString, CmdOrganizeDownloads, "立即整理下载");
             AppendMenu(menu, MfString, CmdSuggestions, pending > 0 ? $"查看建议（{pending}）" : "查看建议");
@@ -174,6 +176,7 @@ internal sealed unsafe partial class TrayHost : IDisposable
             switch (selected)
             {
                 case CmdOpen: _openUi(null); break;
+                case CmdNewWindow: _openUi("--new-window"); break;
                 case CmdSearch: _openSearch(); break;
                 case CmdOrganizeDownloads: Task.Run(_organizeDownloads); break;
                 case CmdSuggestions: _openUi("--page automation"); break;

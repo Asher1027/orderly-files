@@ -30,6 +30,7 @@ public sealed partial class MainWindow : Window
     private sealed record Location(string? Folder, string? Query, string? Tag = null, string? SearchScope = null);
 
     private readonly SpikeOptions _options;
+    private readonly MainWindowLaunch _launch;
     private readonly AgentLink _agent;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _refreshTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _toastTimer;
@@ -50,17 +51,32 @@ public sealed partial class MainWindow : Window
     private bool _searchGlobal = true;
     private string _lastBrowsedFolder = "";
     private IndexStatus? _indexStatus;
-    private SearchWindow? _ownedSearchWindow;
+    private bool _syncingOnActivate;
+    private int _syncedTopologyVersion;
+    private bool _closed;
+    private bool _closingInProgress;
 
-    public MainWindow(SpikeOptions options)
+    internal int WindowDpiStep { get; }
+    internal string CurrentFolderForTest => _folder;
+    internal IReadOnlyList<Entry> EntriesForTest => _entries;
+    internal bool IsLoadedForTest => _tabsLoaded;
+
+    public MainWindow(SpikeOptions options, MainWindowLaunch? launch = null)
     {
         _options = options;
+        _launch = launch ?? new MainWindowLaunch(
+            Folder: options.Open,
+            Query: options.Search,
+            Page: options.Page,
+            RestoreSavedTabs: !options.NewWindow && options.Open is null && options.Search is null && options.SelfTest is null,
+            AllowOnboarding: options.SelfTest is null,
+            SuppressClosePrompt: options.SelfTest is not null);
         InitializeComponent();
         Tokens.StyleList(FileList.Resources);
         // 默认跟随系统；--theme 可以固定深色或浅色（设置页做好之前先用命令行）。
         if (options.Theme is "dark" or "light")
             Root.RequestedTheme = options.Theme == "dark" ? ElementTheme.Dark : ElementTheme.Light;
-        _agent =new AgentLink(PipeNames.ForCurrentUser(options.Pipe), AgentLink.FindAgent(options.Agent), options.AgentArguments());
+        _agent = new AgentLink(PipeNames.ForCurrentUser(options.Pipe), AgentLink.FindAgent(options.Agent), options.AgentArguments());
         _refreshTimer = DispatcherQueue.CreateTimer();
         _refreshTimer.Interval = TimeSpan.FromMilliseconds(250);
         _refreshTimer.IsRepeating = false;
@@ -71,6 +87,7 @@ public sealed partial class MainWindow : Window
         _toastTimer.Tick += (_, _) => ToastSlot.Content = null;
 
         var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        WindowDpiStep = Math.Max(24, (int)Math.Round(32 * scale));
         AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(1280 * scale), (int)(800 * scale)));
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "guixu.ico"));
 
@@ -80,18 +97,44 @@ public sealed partial class MainWindow : Window
         Root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnRootPointerPressed), true);
         Activated += async (_, args) =>
         {
-            // 插拔移动磁盘后回到窗口时更新侧栏和建议数量。
-            if (args.WindowActivationState != WindowActivationState.Deactivated && _ui is not null && Root.IsLoaded)
+            // 插拔移动磁盘后回到窗口时更新侧栏和建议数量；多窗口时同步另一窗口对收藏夹/标签/回收区的修改。
+            if (args.WindowActivationState == WindowActivationState.Deactivated || _closed || _ui is null || !Root.IsLoaded || _syncingOnActivate)
+                return;
+            _syncingOnActivate = true;
+            try
             {
                 await ReloadDrivesAsync();
+                if (_closed)
+                    return;
                 await LoadAutomationStatusAsync();
+                if (_closed)
+                    return;
+                var topology = App.Current.WindowTopologyVersion;
+                if ((App.Current.MainWindowCount > 1 || _syncedTopologyVersion != topology) && !_onboardingActive)
+                {
+                    await SyncCrossWindowSidebarAsync();
+                    _syncedTopologyVersion = topology;
+                }
+            }
+            catch (Exception ex)
+            {
+                CrashLog.Write("窗口激活同步", ex);
+            }
+            finally
+            {
+                _syncingOnActivate = false;
             }
         };
         AppWindow.Closing += OnAppWindowClosing;
         Closed += (_, _) =>
         {
+            _closed = true;
             _watcher?.Dispose();
-            _ownedSearchWindow?.Close();
+            _watcher = null;
+            _refreshTimer.Stop();
+            _toastTimer.Stop();
+            DisposeQuickPreviewOnClose();
+            _ = _agent.DisposeAsync();
         };
     }
 
@@ -99,49 +142,85 @@ public sealed partial class MainWindow : Window
 
     private async void OnAppWindowClosing(Microsoft.UI.Windowing.AppWindow sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs args)
     {
-        if (_allowClose || _options.SelfTest is not null)
+        if (_allowClose || _options.SelfTest is not null || _launch.SuppressClosePrompt)
             return;
-        if (_autoStatus is { Settings.ClosePromptShown: false } status)
+        if (_closingInProgress)
         {
             args.Cancel = true;
-            var dialog = new ContentDialog
-            {
-                XamlRoot = Root.XamlRoot,
-                Title = "关闭主窗口时",
-                Content = "归序默认在关闭窗口后继续在系统托盘后台运行（仅占用几 MB 内存），用于监测下载文件夹和响应快捷整理。你也可以随时在“设置”里修改。",
-                PrimaryButtonText = "收到托盘继续运行（推荐）",
-                SecondaryButtonText = "直接退出归序",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Primary,
-                RequestedTheme = Root.ActualTheme,
-            };
-            var choice = await dialog.ShowAsync();
-            if (choice == ContentDialogResult.None)
+            return;
+        }
+        // 还有其他主窗口开着时，只关闭当前窗口，不弹驻留提示也不停后台服务。
+        if (!App.Current.IsLastMainWindow(this))
+            return;
+
+        args.Cancel = true;
+        _closingInProgress = true;
+        try
+        {
+            await LoadAutomationStatusAsync();
+            if (_closed)
                 return;
-            status.Settings.CloseToTray = choice == ContentDialogResult.Primary;
-            status.Settings.ClosePromptShown = true;
-            await SaveAutomationSettingsAsync(status.Settings);
-            if (!status.Settings.CloseToTray)
+            if (!App.Current.IsLastMainWindow(this))
+            {
+                _allowClose = true;
+                Close();
+                return;
+            }
+            if (_autoStatus is { Settings.ClosePromptShown: false } status)
+            {
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = Root.XamlRoot,
+                    Title = "关闭主窗口时",
+                    Content = "归序默认在关闭窗口后继续在系统托盘后台运行（仅占用几 MB 内存），用于监测下载文件夹和响应快捷整理。你也可以随时在“设置”里修改。",
+                    PrimaryButtonText = "收到托盘继续运行（推荐）",
+                    SecondaryButtonText = "直接退出归序",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Primary,
+                    RequestedTheme = Root.ActualTheme,
+                };
+                var choice = await dialog.ShowAsync();
+                if (choice == ContentDialogResult.None)
+                    return;
+                status.Settings.CloseToTray = choice == ContentDialogResult.Primary;
+                status.Settings.ClosePromptShown = true;
+                await SaveAutomationSettingsAsync(status.Settings);
+                if (!status.Settings.CloseToTray && App.Current.IsLastMainWindow(this))
+                    await _agent.SendAsync(Methods.Shutdown);
+                _allowClose = true;
+                Close();
+                return;
+            }
+            if (_autoStatus is { Settings.CloseToTray: false } && App.Current.IsLastMainWindow(this))
                 await _agent.SendAsync(Methods.Shutdown);
             _allowClose = true;
             Close();
-            return;
         }
-        if (_autoStatus is { Settings.CloseToTray: false })
+        catch (Exception ex)
         {
-            args.Cancel = true;
-            await _agent.SendAsync(Methods.Shutdown);
+            CrashLog.Write("关闭主窗口", ex);
             _allowClose = true;
             Close();
         }
+        finally
+        {
+            _closingInProgress = false;
+        }
+    }
+
+    internal void BringToFront()
+    {
+        if (_options.SelfTest is not null || _launch.SuppressClosePrompt)
+            return;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { State: Microsoft.UI.Windowing.OverlappedPresenterState.Minimized })
+            ShowWindow(hwnd, 9);   // SW_RESTORE 仅还原最小化窗口，避免打断已最大化窗口
+        SetForegroundWindow(hwnd);
     }
 
     internal async Task HandleExternalActivationAsync(string? openFolder, string? page, string? selectPath = null)
     {
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        ShowWindow(hwnd, 9);   // SW_RESTORE
-        if (_options.SelfTest is null)
-            SetForegroundWindow(hwnd);
+        BringToFront();
         if (!string.IsNullOrWhiteSpace(page))
         {
             await ShowPageAsync(page);
@@ -155,44 +234,66 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    internal SearchWindow EnsureOwnedSearchWindow() =>
-        _ownedSearchWindow ??= new SearchWindow(_options, _agent, HandleExternalActivationAsync);
+    internal SearchWindow EnsureOwnedSearchWindow() => App.Current.EnsureSearchWindow();
 
-    internal async Task OpenOwnedSearchWindowAsync(string? query = null)
-    {
-        var win = EnsureOwnedSearchWindow();
-        await win.ShowSearchAsync(query, activate: _options.SelfTest is null);
-    }
+    internal Task OpenOwnedSearchWindowAsync(string? query = null) => App.Current.OpenSearchWindowAsync(query);
 
-    internal async Task OpenOwnedQuickPreviewAsync(string filePath)
+    internal Task OpenOwnedQuickPreviewAsync(string filePath) => App.Current.OpenQuickPreviewAsync(filePath);
+
+    private Task<MainWindow> OpenNewWindowAsync(Location? target = null)
     {
-        var win = EnsureOwnedSearchWindow();
-        await win.ShowDirectPreviewAsync(filePath, activate: _options.SelfTest is null);
+        string? folder = target?.Folder;
+        string? query = target?.Query;
+        string? tag = target?.Tag;
+        string? searchScope = target?.SearchScope;
+        if (target is null)
+        {
+            folder = _folder.Length > 0 ? _folder : _lastBrowsedFolder.Length > 0 ? _lastBrowsedFolder : null;
+        }
+        var created = App.Current.OpenNewMainWindow(
+            folder: folder,
+            query: query,
+            tag: tag,
+            searchScope: searchScope,
+            source: this,
+            activate: _options.SelfTest is null && !_launch.SuppressClosePrompt,
+            restoreSavedTabs: false);
+        return Task.FromResult(created);
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        if (_closed)
+            return;
         _drives = await Task.Run(Places.Drives);
+        if (_closed)
+            return;
         ApplyTheme();
         if (FindChild<ScrollViewer>(FileList) is { } scroller)
             scroller.ViewChanged += (_, _) => PositionRenameBox();
         var (ping, error) = await _agent.CallAsync(Methods.Ping, null, IpcJson.Default.PingReply);
+        if (_closed)
+            return;
         AgentText.Text = error ?? $"后台服务 {ping?.Version} 已连接";
         await LoadFavoritesAsync();
         await LoadLibrariesAsync();
         await LoadSmartFoldersAsync();
         await LoadTagSummaryAsync();
         await LoadAutomationStatusAsync();
+        if (_closed)
+            return;
         _indexStatus = (await _agent.CallAsync(Methods.IndexStatus, null, IpcJson.Default.IndexStatus)).Value;
         await UpdateRecycleSizeAsync();
         await OpenInitialTabsAsync();
-        if (_options.Page is { Length: > 0 } initialPage)
+        if (_closed)
+            return;
+        if ((_launch.Page ?? _options.Page) is { Length: > 0 } initialPage)
             await ShowPageAsync(initialPage);
-        if (_options.SelfTest is null && _autoStatus is { SearchHotkeyConflict: true })
+        if (_options.SelfTest is null && !_launch.SuppressClosePrompt && _autoStatus is { SearchHotkeyConflict: true })
             ShowToast($"全局搜索热键 {_autoStatus.SearchHotkeyDisplay} 已被其他程序占用，可在“设置”中更换。", warning: true);
         UpdateStatus();
         FileList.Focus(FocusState.Programmatic);
-        if (_options.SelfTest is null && _autoStatus is { Settings.OnboardingShown: false })
+        if (_launch.AllowOnboarding && _options.SelfTest is null && _autoStatus is { Settings.OnboardingShown: false })
             await StartOnboardingTourAsync();
         if (_options.SelfTest is { } report)
             await SelfTestAsync(report);
@@ -414,6 +515,8 @@ public sealed partial class MainWindow : Window
     {
         _watcher?.Dispose();
         _watcher = null;
+        if (_closed)
+            return;
         try
         {
             var watcher = new FileSystemWatcher(folder)
@@ -438,6 +541,8 @@ public sealed partial class MainWindow : Window
 
     private void ScheduleRefresh() => DispatcherQueue.TryEnqueue(() =>
     {
+        if (_closed)
+            return;
         _refreshTimer.Stop();
         _refreshTimer.Start();
     });
@@ -726,7 +831,7 @@ public sealed partial class MainWindow : Window
 
     private static bool Down(VirtualKey key) => InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
 
-    private bool EditingText => FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox or PasswordBox;
+    private bool EditingText => Root.XamlRoot is { } xamlRoot && FocusManager.GetFocusedElement(xamlRoot) is TextBox or PasswordBox;
 
     /// <summary>窗口级快捷键。新手引导、快速预览和整理面板打开时优先拦截；焦点在输入框里时不抢输入框自己的按键。</summary>
     private async void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
@@ -818,6 +923,7 @@ public sealed partial class MainWindow : Window
             (VirtualKey.Up, false, true) => GoUpAsync,
             (VirtualKey.F5, _, _) => RefreshAsync,
             (VirtualKey.N, true, false) when Down(VirtualKey.Shift) => NewFolderAsync,
+            (VirtualKey.N, true, false) => () => OpenNewWindowAsync(),
             (VirtualKey.D, true, false) when Down(VirtualKey.Shift) => () => ToggleDualPaneAsync(),
             (VirtualKey.Z, true, false) => () => UndoAsync(),
             _ => null,
