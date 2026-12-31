@@ -55,3 +55,7 @@ dotnet publish v2/src/Guixu.Agent/Guixu.Agent.csproj -c Release -o v2/artifacts/
 dotnet publish v2/src/Guixu.PreviewHost/Guixu.PreviewHost.csproj -c Release -o v2/artifacts/preview-host
 dotnet publish v2/src/Guixu.App/Guixu.App.csproj -c Release -r win-x64 --self-contained true -o v2/artifacts/app
 ```
+
+## 致谢
+
+本项目由 Google Gemini 协助开发与完善。
