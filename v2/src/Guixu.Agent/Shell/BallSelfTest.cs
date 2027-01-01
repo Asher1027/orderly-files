@@ -107,6 +107,12 @@ internal static unsafe class BallSelfTest
                     break;
 
                 case StepPanelAndFs:
+                    // 验证非全屏下 Win+D / 外部最小化或压底指令不会把悬浮球隐藏或降层
+                    SendMessageW(ball.Window, WmSysCommand, ScMinimize, 0);
+                    SetWindowPos(ball.Window, HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+                    ball.CheckFullscreenNow();
+                    if (!IsWindowVisible(ball.Window) || IsIconic(ball.Window) || ((ulong)GetWindowLongPtrW(ball.Window, GwlExStyle) & ExTopmost) == 0)
+                        failures.Add("非全屏下悬浮球未能保持常态可见与置顶");
                     ball.ToggleQuickPanel();
                     if (!ball.PanelOpen)
                         failures.Add("快捷面板未能展开");
@@ -116,7 +122,7 @@ internal static unsafe class BallSelfTest
                         failures.Add("全屏场景未自动隐藏悬浮球与快捷面板");
                     simulatedFullscreen = false;
                     ball.CheckFullscreenNow();
-                    if (ball.HiddenForFullscreen)
+                    if (ball.HiddenForFullscreen || !IsWindowVisible(ball.Window))
                         failures.Add("退出全屏后悬浮球未自动恢复显示");
                     SetTimer(ball.Window, StepQuit, 120, 0);
                     break;

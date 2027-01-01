@@ -55,6 +55,7 @@ internal sealed unsafe partial class FloatingBall
     private const nuint SpinTimer = 2;
     private const nuint ClickTimer = 3;
     private const nuint FullscreenTimer = 4;
+    private const nuint RaiseTimer = 5;
     private const uint WmBallRefresh = 0x8000 + 50;
     private const uint WmDropCompleted = 0x8000 + 51;
 
@@ -70,7 +71,10 @@ internal sealed unsafe partial class FloatingBall
     private nint _window;
     private nint _panelWindow;
     private nint _dropTarget;
+    private nint _fgHook;
+    private nint _minHook;
     private uint _dpi = 96;
+    private bool _closing;
 
     // 锚点与贴边状态（始终记录完整圆球左上角在当前显示器上的基准坐标）
     private string _monitorName = "";
@@ -226,7 +230,12 @@ internal sealed unsafe partial class FloatingBall
 
         RenderBall();
         ShowWindow(_window, ShowNoActivate);
-        SetTimer(_window, FullscreenTimer, 1500, 0);
+        SetWindowPos(_window, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
+        SetTimer(_window, FullscreenTimer, 1000, 0);
+
+        var hookProc = (nint)(delegate* unmanaged[Stdcall]<nint, uint, nint, int, int, uint, uint, void>)&WinEventProc;
+        _fgHook = SetWinEventHook(EventSystemForeground, EventSystemForeground, 0, hookProc, 0, 0, WinEventOutOfContext | WinEventSkipOwnProcess);
+        _minHook = SetWinEventHook(EventSystemMinimizeStart, EventSystemMinimizeEnd, 0, hookProc, 0, 0, WinEventOutOfContext | WinEventSkipOwnProcess);
 
         var unknown = Com.GetOrCreateComInterfaceForObject(new DropTarget(this), CreateComInterfaceFlags.None);
         Marshal.QueryInterface(unknown, Iids.DropTarget, out _dropTarget);
@@ -238,6 +247,16 @@ internal sealed unsafe partial class FloatingBall
         {
             TranslateMessage(message);
             DispatchMessageW(message);
+        }
+        if (_fgHook != 0)
+        {
+            UnhookWinEvent(_fgHook);
+            _fgHook = 0;
+        }
+        if (_minHook != 0)
+        {
+            UnhookWinEvent(_minHook);
+            _minHook = 0;
         }
         if (_dropTarget != 0)
         {
@@ -381,51 +400,177 @@ internal sealed unsafe partial class FloatingBall
         });
     }
 
-    // ── 全屏场景自动隐藏 ─────────────────────────────────────
+    // ── 全屏场景自动隐藏与桌面常态置顶维护 ───────────────────
 
-    private void UpdateFullscreenVisibility()
+    private void UpdateFullscreenVisibility(bool fromShellEvent = false)
     {
-        if (_window == 0)
+        if (_window == 0 || _closing)
             return;
         var shouldHide = DetectFullscreen();
-        if (shouldHide == _hiddenForFullscreen)
+        if (shouldHide != _hiddenForFullscreen)
+        {
+            _hiddenForFullscreen = shouldHide;
+            if (shouldHide)
+            {
+                HidePanel();
+                ShowWindow(_window, ShowHide);
+            }
+            else
+            {
+                ShowWindow(_window, ShowNoActivate);
+                SetWindowPos(_window, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
+                RenderBall();
+            }
             return;
-        _hiddenForFullscreen = shouldHide;
-        if (shouldHide)
-        {
-            HidePanel();
-            ShowWindow(_window, ShowHide);
         }
-        else
-        {
+
+        if (!shouldHide)
+            EnsureVisibleAndTopmost(forceTopmost: fromShellEvent && IsDesktopForeground());
+    }
+
+    /// <summary>
+    /// 防止 Win+D（显示桌面）或桌面层抬升把悬浮球压到桌面/壁纸下方或意外隐藏。
+    /// 仅在可见性丢失、置顶位丢失、被桌面窗口遮挡，或刚切回桌面时才做一次无焦点置顶恢复。
+    /// </summary>
+    private void EnsureVisibleAndTopmost(bool forceTopmost)
+    {
+        if (_window == 0 || _hiddenForFullscreen || _closing)
+            return;
+        var needRestore = !IsWindowVisible(_window) || IsIconic(_window);
+        var lostTopmost = ((ulong)GetWindowLongPtrW(_window, GwlExStyle) & ExTopmost) == 0;
+        if (!needRestore && !lostTopmost && !forceTopmost && !IsBuriedBehindDesktop())
+            return;
+        if (needRestore)
             ShowWindow(_window, ShowNoActivate);
+        SetWindowPos(_window, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
+        if (_panelOpen && _panelWindow != 0)
+            SetWindowPos(_panelWindow, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+        if (needRestore)
             RenderBall();
+    }
+
+    private bool IsDesktopForeground()
+    {
+        var fg = GetForegroundWindow();
+        if (fg == 0)
+            return true;
+        var cls = ReadClassName(fg);
+        var proc = ReadProcessName(fg);
+        return IsDesktopAncestor(fg) || FloatingBallPolicy.IsDesktopOrShellWindow(cls, proc);
+    }
+
+    private bool IsBuriedBehindDesktop()
+    {
+        var prev = GetWindow(_window, GwHwndPrev);
+        for (var i = 0; i < 64 && prev != 0; i++, prev = GetWindow(prev, GwHwndPrev))
+        {
+            if (!IsWindowVisible(prev))
+                continue;
+            var cls = ReadClassName(prev);
+            if (cls is "Progman" or "WorkerW" or "WPEVideoWallpaper" or "SHELLDLL_DefView")
+                return true;
         }
+        return false;
     }
 
     private bool DetectFullscreen()
     {
         if (_host.FullscreenDetector is not null)
             return _host.FullscreenDetector();
-        if (NotificationSender.IsFullscreenOrBusy())
-            return true;
+
+        var quns = NotificationSender.QueryUserNotificationState();
         var fg = GetForegroundWindow();
-        if (fg == 0 || fg == _window || fg == _panelWindow || !IsWindowVisible(fg))
-            return false;
-        var clsBuf = stackalloc char[64];
-        var clsLen = GetClassNameW(fg, clsBuf, 64);
-        var cls = clsLen > 0 ? new string(clsBuf, 0, clsLen) : "";
-        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
-            return false;
+        if (fg == 0)
+        {
+            return FloatingBallPolicy.ShouldHideForFullscreen(new ForegroundWindowSnapshot(
+                quns, HasForeground: false, IsOwnWindow: false, IsVisible: false, IsCloaked: false,
+                IsTransparentOverlay: false, IsDesktopChildOrOwned: false, SameMonitor: false,
+                CoversMonitor: false, HasTaskbarGap: false, IsMaximizedWithCaption: false, "", ""));
+        }
+
+        var isOwn = fg == _window || fg == _panelWindow;
+        var visible = IsWindowVisible(fg);
+        var cloaked = DwmGetWindowAttribute(fg, DwmwaCloaked, out var cloakFlags, sizeof(int)) == 0 && cloakFlags != 0;
+        var exStyle = (ulong)GetWindowLongPtrW(fg, GwlExStyle);
+        var style = (ulong)GetWindowLongPtrW(fg, GwlStyle);
+        var transparentOverlay = (exStyle & ExTransparent) != 0;
+        var cls = ReadClassName(fg);
+        var proc = ReadProcessName(fg);
+        var desktopRelated = IsDesktopAncestor(fg);
+
         var mon = MonitorFromWindow(fg, MonitorDefaultToNearest);
         var ballMon = MonitorFromWindow(_window, MonitorDefaultToNearest);
-        if (mon == 0 || mon != ballMon)
-            return false;
-        var info = new MonitorInfoEx { Size = (uint)sizeof(MonitorInfoEx) };
-        if (!GetMonitorInfoW(mon, ref info) || !GetWindowRect(fg, out var rect))
-            return false;
-        return rect.Left <= info.Monitor.Left && rect.Top <= info.Monitor.Top
-            && rect.Right >= info.Monitor.Right && rect.Bottom >= info.Monitor.Bottom;
+        var sameMon = mon != 0 && mon == ballMon;
+        var covers = false;
+        var hasTaskbarGap = false;
+        if (sameMon)
+        {
+            var info = new MonitorInfoEx { Size = (uint)sizeof(MonitorInfoEx) };
+            if (GetMonitorInfoW(mon, ref info) && GetWindowRect(fg, out var rect))
+            {
+                covers = rect.Left <= info.Monitor.Left && rect.Top <= info.Monitor.Top
+                    && rect.Right >= info.Monitor.Right && rect.Bottom >= info.Monitor.Bottom;
+                hasTaskbarGap = (info.Work.Left > info.Monitor.Left + 8)
+                    || (info.Work.Top > info.Monitor.Top + 8)
+                    || (info.Monitor.Right - info.Work.Right > 8)
+                    || (info.Monitor.Bottom - info.Work.Bottom > 8);
+            }
+        }
+        var maxWithCaption = IsZoomed(fg) && (style & WsCaption) == WsCaption;
+
+        var snapshot = new ForegroundWindowSnapshot(
+            quns, HasForeground: true, isOwn, visible, cloaked, transparentOverlay, desktopRelated,
+            sameMon, covers, hasTaskbarGap, maxWithCaption, cls, proc);
+        return FloatingBallPolicy.ShouldHideForFullscreen(snapshot);
+    }
+
+    private static string ReadClassName(nint hwnd)
+    {
+        var buf = stackalloc char[64];
+        var len = GetClassNameW(hwnd, buf, 64);
+        return len > 0 ? new string(buf, 0, len) : "";
+    }
+
+    private static string ReadProcessName(nint hwnd)
+    {
+        _ = GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid == 0)
+            return "";
+        var handle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+        if (handle == 0)
+            return "";
+        try
+        {
+            var buf = stackalloc char[260];
+            uint size = 260;
+            if (!QueryFullProcessImageNameW(handle, 0, buf, ref size) || size == 0)
+                return "";
+            return Path.GetFileName(new string(buf, 0, (int)size));
+        }
+        finally
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    private static bool IsDesktopAncestor(nint hwnd)
+    {
+        var root = GetAncestor(hwnd, GaRoot);
+        if (root != 0 && root != hwnd && ReadClassName(root) is "Progman" or "WorkerW")
+            return true;
+        var rootOwner = GetAncestor(hwnd, GaRootOwner);
+        return rootOwner != 0 && rootOwner != hwnd && ReadClassName(rootOwner) is "Progman" or "WorkerW";
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void WinEventProc(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint eventThread, uint eventTime)
+    {
+        var ball = _current;
+        if (ball is null || ball._window == 0 || ball._closing)
+            return;
+        if (hwnd == ball._window || hwnd == ball._panelWindow)
+            return;
+        SetTimer(ball._window, RaiseTimer, 80, 0);
     }
 
     // ── 排队执行拖入分类 ─────────────────────────────────────
@@ -906,6 +1051,17 @@ internal sealed unsafe partial class FloatingBall
             case WmNcHitTest:
                 return HitClient;
 
+            case WmSysCommand when (wParam & 0xFFF0) == ScMinimize:
+                // 拦截 Win+D / 全部最小化对悬浮球的最小化指令，保持常态贴边可见。
+                return 0;
+
+            case WmWindowPosChanging when lParam != 0 && !ball._hiddenForFullscreen && !ball._closing:
+                var wp = (WindowPos*)lParam;
+                wp->Flags &= ~SwpHideWindow;
+                if ((wp->Flags & SwpNoZOrder) == 0 && wp->HwndInsertAfter != HwndTopmost && (ball._panelWindow == 0 || wp->HwndInsertAfter != ball._panelWindow))
+                    wp->HwndInsertAfter = HwndTopmost;
+                return 0;
+
             case WmMouseMove:
                 if (!ball._trackingLeave)
                 {
@@ -1031,7 +1187,12 @@ internal sealed unsafe partial class FloatingBall
                 return 0;
 
             case WmTimer when wParam == FullscreenTimer:
-                ball.UpdateFullscreenVisibility();
+                ball.UpdateFullscreenVisibility(fromShellEvent: false);
+                return 0;
+
+            case WmTimer when wParam == RaiseTimer:
+                KillTimer(window, RaiseTimer);
+                ball.UpdateFullscreenVisibility(fromShellEvent: true);
                 return 0;
 
             case WmBallRefresh:
@@ -1066,6 +1227,9 @@ internal sealed unsafe partial class FloatingBall
                 return 0;
 
             case WmClose:
+                ball._closing = true;
+                KillTimer(window, FullscreenTimer);
+                KillTimer(window, RaiseTimer);
                 ball.HidePanel();
                 if (ball._panelWindow != 0)
                 {

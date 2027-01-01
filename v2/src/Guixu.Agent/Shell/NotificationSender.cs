@@ -104,10 +104,13 @@ internal static partial class NotificationSender
         }
     }
 
+    public static int QueryUserNotificationState() =>
+        SHQueryUserNotificationState(out var state) == 0 ? state : -1;
+
     public static bool IsFullscreenOrBusy()
     {
         // QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4
-        return SHQueryUserNotificationState(out var state) == 0 && state is 2 or 3 or 4;
+        return QueryUserNotificationState() is 2 or 3 or 4;
     }
 
     private static void EnsureStartMenuShortcut(string appExe)
