@@ -780,6 +780,16 @@ public sealed partial class MainWindow : Window
         EndAddressEdit();
         if (text.Length == 0)
             return;
+        if (Guixu.Core.TerminalSpecs.TryParseAddressCommand(text, out var termKind))
+        {
+            var targetDir = _folder.Length > 0 ? _folder : _lastBrowsedFolder;
+            if (targetDir.Length > 0 && Directory.Exists(targetDir))
+                await OpenTerminalInFolderAsync(targetDir, termKind);
+            else
+                ShowToast("当前视图没有对应文件夹，无法启动终端。", warning: true);
+            FileList.Focus(FocusState.Programmatic);
+            return;
+        }
         if (!Path.IsPathRooted(text) && _folder.Length > 0)
             text = Path.Combine(_folder, text);
         string full;
@@ -926,6 +936,30 @@ public sealed partial class MainWindow : Window
             (VirtualKey.N, true, false) => () => OpenNewWindowAsync(),
             (VirtualKey.D, true, false) when Down(VirtualKey.Shift) => () => ToggleDualPaneAsync(),
             (VirtualKey.Z, true, false) => () => UndoAsync(),
+            (VirtualKey.Enter, false, true) => () =>
+            {
+                var paths = SelectedPaths();
+                if (paths.Count == 0 && _folder.Length > 0)
+                    paths = [_folder];
+                return paths.Count > 0 ? ShowPropertiesAsync(paths) : Task.CompletedTask;
+            },
+            (VirtualKey.C, true, false) when Down(VirtualKey.Shift) => () =>
+            {
+                var paths = SelectedPaths();
+                if (paths.Count == 0 && _folder.Length > 0)
+                    paths = [_folder];
+                return paths.Count > 0 ? CopyPathsToClipboardAsync(paths) : Task.CompletedTask;
+            },
+            (VirtualKey.F10, false, false) when Down(VirtualKey.Shift) => () =>
+            {
+                ShowKeyboardContextMenu(isDualPane: false);
+                return Task.CompletedTask;
+            },
+            (VirtualKey.Application, false, false) => () =>
+            {
+                ShowKeyboardContextMenu(isDualPane: false);
+                return Task.CompletedTask;
+            },
             _ => null,
         };
         if (action is null)
@@ -940,16 +974,27 @@ public sealed partial class MainWindow : Window
         if (_onboardingActive)
             return;
         var ctrl = Down(VirtualKey.Control);
-        Func<Task>? action = (e.Key, ctrl) switch
+        var shift = Down(VirtualKey.Shift);
+        var alt = e.KeyStatus.IsMenuKeyDown;
+        Func<Task>? action = (e.Key, ctrl, alt) switch
         {
-            (VirtualKey.Space, false) => ToggleQuickPreviewAsync,
-            (VirtualKey.Enter, false) => OpenSelectionAsync,
-            (VirtualKey.Delete, _) => Down(VirtualKey.Shift) ? new Func<Task>(PurgeSelectionAsync) : DeleteSelectionAsync,
-            (VirtualKey.F2, false) => () => Selected().Count > 1 ? OpenBatchRenameDrawerAsync(SelectedPaths()) : BeginRenameAsync(),
-            (VirtualKey.C, true) => () => ToClipboardAsync(cut: false),
-            (VirtualKey.X, true) => () => ToClipboardAsync(cut: true),
-            (VirtualKey.V, true) => PasteAsync,
-            (VirtualKey.Back, false) => GoUpAsync,
+            (VirtualKey.Space, false, false) => ToggleQuickPreviewAsync,
+            (VirtualKey.Enter, false, true) => () =>
+            {
+                var paths = SelectedPaths();
+                if (paths.Count == 0 && _folder.Length > 0)
+                    paths = [_folder];
+                return paths.Count > 0 ? ShowPropertiesAsync(paths) : Task.CompletedTask;
+            },
+            (VirtualKey.Enter, false, false) => OpenSelectionAsync,
+            (VirtualKey.Delete, _, false) => shift ? new Func<Task>(PurgeSelectionAsync) : DeleteSelectionAsync,
+            (VirtualKey.F2, false, false) => () => Selected().Count > 1 ? OpenBatchRenameDrawerAsync(SelectedPaths()) : BeginRenameAsync(),
+            (VirtualKey.C, true, false) when shift => () => CopyPathsToClipboardAsync(SelectedPaths().Count > 0 ? SelectedPaths() : (_folder.Length > 0 ? [_folder] : [])),
+            (VirtualKey.C, true, false) => () => ToClipboardAsync(cut: false),
+            (VirtualKey.X, true, false) => () => ToClipboardAsync(cut: true),
+            (VirtualKey.V, true, false) => PasteAsync,
+            (VirtualKey.A, true, false) => () => { FileList.SelectAll(); return Task.CompletedTask; },
+            (VirtualKey.Back, false, false) => GoUpAsync,
             _ => null,
         };
         if (action is null)
@@ -1045,6 +1090,15 @@ public sealed partial class MainWindow : Window
             var open = _ui.Secondary("打开", Glyph.Open);
             open.Click += async (_, _) => await OpenEntryAsync(entry);
             var actions = Ui.V(Space2, organize, open);
+            if (!entry.IsFolder)
+            {
+                var openWith = _ui.Subtle("打开方式…", Glyph.OpenWith);
+                openWith.Click += (_, _) => ShellInterop.ShowOpenWithDialog(MainHwnd, entry.Path);
+                actions.Children.Add(openWith);
+            }
+            var propBtn = _ui.Subtle("属性", Glyph.Info);
+            propBtn.Click += async (_, _) => await ShowPropertiesAsync([entry.Path]);
+            actions.Children.Add(propBtn);
             var titleBlock = Ui.V(2, _ui.Text(entry.Name, FontSubtitle, bold: true, wrap: true), _ui.Caption("按空格键快速预览"));
             content = Ui.V(Space3, visual, titleBlock, BuildPreviewTags(entry), _ui.Divider(), properties, _ui.Divider(), actions);
             if (entry.Kind is "image" or "video" || entry.Name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))

@@ -91,6 +91,19 @@ public sealed partial class MainWindow
             keepDaysCombo.Items.Add($"{d} 天（到期转入 Windows 回收站）");
         keepDaysCombo.SelectedIndex = Math.Max(0, Array.IndexOf(keepOptions, settings.RecycleKeepDays));
 
+        var terminalOptions = new[]
+        {
+            TerminalKind.Auto,
+            TerminalKind.WindowsTerminal,
+            TerminalKind.PowerShell7,
+            TerminalKind.WindowsPowerShell,
+            TerminalKind.Cmd,
+        };
+        var terminalCombo = new ComboBox { Header = "默认终端与 PowerShell（右键及地址栏）", Width = 320 };
+        foreach (var kind in terminalOptions)
+            terminalCombo.Items.Add(TerminalSpecs.DisplayLabel(kind));
+        terminalCombo.SelectedIndex = Math.Max(0, Array.IndexOf(terminalOptions, TerminalSpecs.ParseKind(settings.PreferredTerminal)));
+
         var saveResident = _ui.Primary("保存后台、外壳与通知设置", Glyph.Accept);
         saveResident.Click += async (_, _) =>
         {
@@ -101,6 +114,7 @@ public sealed partial class MainWindow
             settings.DoNotDisturb = dndToggle.IsOn;
             settings.ContextMenuEnabled = contextMenuToggle.IsOn;
             settings.RecycleKeepDays = keepOptions[Math.Max(0, keepDaysCombo.SelectedIndex)];
+            settings.PreferredTerminal = TerminalSpecs.ToKey(terminalOptions[Math.Max(0, terminalCombo.SelectedIndex)]);
             if (await SaveAutomationSettingsAsync(settings))
                 ShowToast("已保存后台、外壳与通知设置");
         };
@@ -111,6 +125,7 @@ public sealed partial class MainWindow
             Ui.Columns("*,*", Space4, closeTray, autoStart),
             Ui.Columns("*,*", Space4, notifyEnable, dndToggle),
             Ui.Columns("*,*", Space4, contextMenuToggle, keepDaysCombo),
+            terminalCombo,
             Ui.H(Space2, saveResident, openGuide)), Space4));
 
         // 2.5 桌面悬浮球与全局快速搜索热键

@@ -66,26 +66,48 @@ public sealed partial class MainWindow
 
     // ── 新建 ─────────────────────────────────────────────────
 
-    private async Task NewFolderAsync()
+    private Task NewFolderAsync() => NewFolderInAsync(_folder, isDualPane: false);
+
+    private async Task NewFolderInAsync(string folder, bool isDualPane)
     {
-        if (_folder.Length == 0)
+        if (folder.Length == 0)
             return;
-        var reply = await RunAsync(OpMethods.NewFolder, new OpRequest { Parent = _folder }, "正在新建文件夹…");
+        var reply = await RunAsync(OpMethods.NewFolder, new OpRequest { Parent = folder }, "正在新建文件夹…");
+        if (isDualPane)
+        {
+            if (_dualPaneOpen && _dualFolder.Length > 0)
+                await LoadDualFolderAsync(_dualFolder);
+            if (Done(reply) is [var createdDual] && _dualEntries.FirstOrDefault(e => Same(e.Path, createdDual)) is { } dualEntry)
+                await BeginDualRenameAsync(dualEntry);
+            return;
+        }
         if (Done(reply) is [var created])
             await BeginRenameAsync(created);
     }
 
-    private async Task NewFileAsync(string name)
+    private Task NewFileAsync(string name) => NewFileInAsync(_folder, name, isDualPane: false);
+
+    private async Task NewFileInAsync(string folder, string name, bool isDualPane)
     {
-        if (_folder.Length == 0)
+        if (folder.Length == 0)
             return;
-        var reply = await RunAsync(OpMethods.NewFile, new OpRequest { Parent = _folder, Name = name }, "正在新建文件…");
+        var reply = await RunAsync(OpMethods.NewFile, new OpRequest { Parent = folder, Name = name }, "正在新建文件…");
+        if (isDualPane)
+        {
+            if (_dualPaneOpen && _dualFolder.Length > 0)
+                await LoadDualFolderAsync(_dualFolder);
+            if (Done(reply) is [var createdDual] && _dualEntries.FirstOrDefault(e => Same(e.Path, createdDual)) is { } dualEntry)
+                await BeginDualRenameAsync(dualEntry);
+            return;
+        }
         if (Done(reply) is [var created])
             await BeginRenameAsync(created);
     }
 
-    /// <summary>“新建”菜单：文件夹、常用文档，以及模板文件夹里其他扩展名的模板。</summary>
-    private MenuFlyout NewMenu()
+    /// <summary>“新建”菜单：文件夹、常用文档与 PowerShell 脚本，以及模板文件夹里其他扩展名的模板。</summary>
+    private MenuFlyout NewMenu() => NewMenuFor(_folder, isDualPane: false);
+
+    private MenuFlyout NewMenuFor(string folder, bool isDualPane)
     {
         var menu = new MenuFlyout();
         void Add(string text, string glyph, Func<Task> action, string? accelerator = null)
@@ -94,15 +116,15 @@ public sealed partial class MainWindow
             item.Click += async (_, _) => await action();
             menu.Items.Add(item);
         }
-        Add("文件夹", Glyph.NewFolder, NewFolderAsync, "Ctrl+Shift+N");
+        Add("文件夹", Glyph.NewFolder, () => NewFolderInAsync(folder, isDualPane), isDualPane ? null : "Ctrl+Shift+N");
         menu.Items.Add(new MenuFlyoutSeparator());
         var builtIn = new (string Text, string Name)[]
         {
-            ("文本文档", "新建文本文档.txt"), ("Markdown 文档", "新建 Markdown 文档.md"), ("Word 文档", "新建 Word 文档.docx"),
-            ("Excel 工作表", "新建 Excel 工作表.xlsx"), ("PowerPoint 演示文稿", "新建 PowerPoint 演示文稿.pptx"),
+            ("文本文档", "新建文本文档.txt"), ("Markdown 文档", "新建 Markdown 文档.md"), ("PowerShell 脚本", "新建脚本.ps1"),
+            ("Word 文档", "新建 Word 文档.docx"), ("Excel 工作表", "新建 Excel 工作表.xlsx"), ("PowerPoint 演示文稿", "新建 PowerPoint 演示文稿.pptx"),
         };
         foreach (var (text, name) in builtIn)
-            Add(text, FileKinds.Glyph(FileKinds.Of(name, false)), () => NewFileAsync(name));
+            Add(text, FileKinds.Glyph(FileKinds.Of(name, false)), () => NewFileInAsync(folder, name, isDualPane));
         // 用户放进模板文件夹的其他类型：按模板的文件名新建。
         var templates = TemplatesFolder;
         var known = builtIn.Select(entry => Path.GetExtension(entry.Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -113,7 +135,7 @@ public sealed partial class MainWindow
                 foreach (var template in Directory.EnumerateFiles(templates).Where(file => known.Add(Path.GetExtension(file))).Take(20))
                 {
                     var name = "新建 " + Path.GetFileName(template);
-                    Add(Path.GetFileNameWithoutExtension(template), FileKinds.Glyph(FileKinds.Of(template, false)), () => NewFileAsync(name));
+                    Add(Path.GetFileNameWithoutExtension(template), FileKinds.Glyph(FileKinds.Of(template, false)), () => NewFileInAsync(folder, name, isDualPane));
                 }
             }
         }
@@ -231,13 +253,21 @@ public sealed partial class MainWindow
     // ── 删除 ─────────────────────────────────────────────────
 
     /// <summary>Delete：移入归序回收区，可以撤销，不用确认。</summary>
-    private async Task DeleteSelectionAsync()
+    private Task DeleteSelectionAsync() => DeletePathsAsync(SelectedPaths(), isDualPane: false);
+
+    private async Task DeletePathsAsync(IReadOnlyList<string> paths, bool isDualPane)
     {
-        var paths = SelectedPaths();
         if (paths.Count == 0)
             return;
         var index = FileList.SelectedIndex;
-        await RunAsync(OpMethods.Delete, new OpRequest { Paths = paths }, paths.Count == 1 ? "正在移入回收区…" : $"正在把 {paths.Count} 个项目移入回收区…");
+        await RunAsync(OpMethods.Delete, new OpRequest { Paths = [.. paths] }, paths.Count == 1 ? "正在移入回收区…" : $"正在把 {paths.Count} 个项目移入回收区…");
+        if (isDualPane)
+        {
+            if (_dualPaneOpen && _dualFolder.Length > 0)
+                await LoadDualFolderAsync(_dualFolder);
+            _dualListView?.Focus(FocusState.Programmatic);
+            return;
+        }
         // 选中原位置附近的一项，便于连续删除。
         if (_entries.Count > 0 && FileList.SelectedItems.Count == 0)
             FileList.SelectedIndex = Math.Clamp(index, 0, _entries.Count - 1);
@@ -245,15 +275,23 @@ public sealed partial class MainWindow
     }
 
     /// <summary>Shift+Delete：彻底删除，不能撤销，先单独确认。</summary>
-    private async Task PurgeSelectionAsync()
+    private Task PurgeSelectionAsync() => PurgePathsAsync(SelectedPaths(), isDualPane: false);
+
+    private async Task PurgePathsAsync(IReadOnlyList<string> paths, bool isDualPane)
     {
-        var paths = SelectedPaths();
         if (paths.Count == 0)
             return;
         var what = paths.Count == 1 ? $"“{Path.GetFileName(paths[0])}”" : $"这 {paths.Count} 个项目";
         if (!await ConfirmAsync("彻底删除？", $"{what}将被彻底删除，不进回收区，也不能撤销。", "彻底删除"))
             return;
-        await RunAsync(OpMethods.Purge, new OpRequest { Paths = paths }, "正在彻底删除…");
+        await RunAsync(OpMethods.Purge, new OpRequest { Paths = [.. paths] }, "正在彻底删除…");
+        if (isDualPane)
+        {
+            if (_dualPaneOpen && _dualFolder.Length > 0)
+                await LoadDualFolderAsync(_dualFolder);
+            _dualListView?.Focus(FocusState.Programmatic);
+            return;
+        }
         FileList.Focus(FocusState.Programmatic);
     }
 
@@ -274,9 +312,9 @@ public sealed partial class MainWindow
 
     // ── 剪贴板：与资源管理器互通 ─────────────────────────────
 
-    private async Task ToClipboardAsync(bool cut)
+    private async Task ToClipboardAsync(bool cut, IReadOnlyList<Entry>? overrideSelected = null)
     {
-        var selected = Selected();
+        var selected = overrideSelected ?? Selected();
         if (selected.Count == 0)
             return;
         var items = new List<IStorageItem>();
@@ -306,12 +344,16 @@ public sealed partial class MainWindow
         _cutPaths.UnionWith(paths);
         foreach (var entry in _entries)
             entry.IsCut = _cutPaths.Contains(entry.Path);
+        foreach (var entry in _dualEntries)
+            entry.IsCut = _cutPaths.Contains(entry.Path);
     }
 
     /// <summary>粘贴剪贴板里的文件：资源管理器里剪切的是移动，复制的是复制。重名时保留两者。</summary>
-    private async Task PasteAsync()
+    private Task PasteAsync() => PasteIntoFolderAsync(_folder, isDualPane: false);
+
+    private async Task PasteIntoFolderAsync(string targetFolder, bool isDualPane)
     {
-        if (_folder.Length == 0)
+        if (targetFolder.Length == 0)
             return;
         var view = Clipboard.GetContent();
         if (!view.Contains(StandardDataFormats.StorageItems))
@@ -332,7 +374,7 @@ public sealed partial class MainWindow
         if (paths.Count == 0)
             return;
         var move = (view.RequestedOperation & DataPackageOperation.Move) != 0;
-        var reply = await RunAsync(move ? OpMethods.Move : OpMethods.Copy, new OpRequest { Paths = paths, Destination = _folder },
+        var reply = await RunAsync(move ? OpMethods.Move : OpMethods.Copy, new OpRequest { Paths = paths, Destination = targetFolder },
             move ? $"正在移动 {paths.Count} 个项目…" : $"正在复制 {paths.Count} 个项目…");
         if (reply is null)
             return;
@@ -341,6 +383,12 @@ public sealed partial class MainWindow
             // 和资源管理器一样：剪切的内容粘贴一次后就清掉。
             Clipboard.Clear();
             MarkCut([]);
+        }
+        if (isDualPane)
+        {
+            if (_dualPaneOpen && _dualFolder.Length > 0)
+                await LoadDualFolderAsync(_dualFolder);
+            return;
         }
         SelectPaths(Done(reply));
     }
@@ -493,103 +541,9 @@ public sealed partial class MainWindow
         element.Drop += async (_, e) => await DropAsync(e, target);
     }
 
-    // ── 右键菜单 ─────────────────────────────────────────────
+    // ── 右键菜单（详细构建与系统外壳操作在 MainWindow.ContextMenus.cs） ──
 
-    private void OnListRightTapped(object sender, RightTappedRoutedEventArgs e)
-    {
-        var entry = (e.OriginalSource as FrameworkElement)?.DataContext as Entry;
-        if (entry is null)
-            FileList.SelectedItems.Clear();
-        else if (!FileList.SelectedItems.Contains(entry))
-            SelectPaths([entry.Path]);
-        e.Handled = true;
-        ContextMenu(entry is not null).ShowAt(FileList, e.GetPosition(FileList));
-    }
-
-    private MenuFlyout ContextMenu(bool onItems)
-    {
-        var menu = new MenuFlyout();
-        void Add(string text, string glyph, Func<Task> action, string? keys = null, bool enabled = true)
-        {
-            var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph }, KeyboardAcceleratorTextOverride = keys ?? "", IsEnabled = enabled };
-            item.Click += async (_, _) => await action();
-            menu.Items.Add(item);
-        }
-        void Separator() => menu.Items.Add(new MenuFlyoutSeparator());
-        var selected = Selected();
-        if (onItems)
-        {
-            var paths = selected.Select(entry => entry.Path).ToList();
-            if (selected.Count == 1)
-            {
-                Add("打开", Glyph.Open, () => OpenEntryAsync(selected[0]), "Enter");
-                Add("快速预览", Glyph.Search, () => OpenQuickPreviewAsync(selected[0]), "Space");
-                if (selected[0].IsFolder)
-                {
-                    Add("在新标签页中打开", Glyph.Add, () => NewTabAsync(new Location(selected[0].Path, null)));
-                    Add("在新窗口中打开", Glyph.NewWindow, () => OpenNewWindowAsync(new Location(selected[0].Path, null)));
-                    if (IsFavorite(selected[0].Path))
-                        Add("从收藏夹移除", Glyph.Cancel, () => UnpinFavoriteAsync(selected[0].Path));
-                    else
-                        Add("固定到收藏夹", Glyph.Pin, () => PinFavoriteAsync(selected[0].Path));
-                    Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(selected[0].Path));
-                }
-            }
-            Add("整理到…", Glyph.Wand, () => OpenOrganizeToTargetAsync(paths));
-            Add("按分流规则自动分类", Glyph.Automation, () => HandleDropAutoClassifyAsync(paths));
-            Add("编辑标签…", Glyph.Tag, () => EditTagsDialogAsync(paths));
-            Add("在资源管理器中显示", Glyph.Folder, () =>
-            {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{selected[0].Path}\"") { UseShellExecute = true })?.Dispose();
-                return Task.CompletedTask;
-            });
-            Separator();
-            Add("剪切", Glyph.Cut, () => ToClipboardAsync(cut: true), "Ctrl+X");
-            Add("复制", Glyph.Copy, () => ToClipboardAsync(cut: false), "Ctrl+C");
-            Add("复制路径", Glyph.Link, () =>
-            {
-                var package = new DataPackage();
-                package.SetText(string.Join(Environment.NewLine, selected.Select(entry => entry.Path)));
-                Clipboard.SetContent(package);
-                ShowToast(selected.Count == 1 ? "已复制路径" : $"已复制 {selected.Count} 个路径");
-                return Task.CompletedTask;
-            });
-            Separator();
-            Add("重命名", Glyph.Rename, () => BeginRenameAsync(), "F2", selected.Count == 1);
-            Add("批量重命名…", Glyph.Edit, () => OpenBatchRenameDrawerAsync(paths), selected.Count > 1 ? "F2" : null, selected.Count >= 1);
-            Add("删除", Glyph.Delete, DeleteSelectionAsync, "Delete");
-            Add("彻底删除…", Glyph.Delete, PurgeSelectionAsync, "Shift+Delete");
-        }
-        else
-        {
-            var create = new MenuFlyoutSubItem { Text = "新建", Icon = new FontIcon { Glyph = Glyph.Add }, IsEnabled = _folder.Length > 0 };
-            var source = NewMenu();
-            var items = source.Items.ToList();
-            source.Items.Clear();
-            foreach (var item in items)
-                create.Items.Add(item);
-            menu.Items.Add(create);
-            Add("粘贴", Glyph.Paste, PasteAsync, "Ctrl+V", _folder.Length > 0);
-            Separator();
-            Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(_folder), enabled: _folder.Length > 0);
-            if (_folder.Length > 0)
-            {
-                if (IsFavorite(_folder))
-                    Add("从收藏夹移除", Glyph.Cancel, () => UnpinFavoriteAsync(_folder));
-                else
-                    Add("固定当前文件夹到收藏夹", Glyph.Pin, () => PinFavoriteAsync(_folder));
-            }
-            Separator();
-            Add("刷新", Glyph.Refresh, RefreshAsync, "F5");
-            Add("在新窗口中打开", Glyph.NewWindow, () => OpenNewWindowAsync(), "Ctrl+N", enabled: _folder.Length > 0);
-            Add("在资源管理器中打开", Glyph.Folder, () =>
-            {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_folder}\"") { UseShellExecute = true })?.Dispose();
-                return Task.CompletedTask;
-            }, enabled: _folder.Length > 0);
-        }
-        return menu;
-    }
+    private void OnListRightTapped(object sender, RightTappedRoutedEventArgs e) => HandleMainListRightTapped(e);
 
     // ── 反馈条 ───────────────────────────────────────────────
 

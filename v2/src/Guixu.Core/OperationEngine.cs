@@ -1,3 +1,5 @@
+using System.IO.Compression;
+
 namespace Guixu.Core;
 
 /// <summary>统一操作引擎的操作类型。</summary>
@@ -9,6 +11,8 @@ public static class OpKind
     public const string BatchRename = "batch_rename";
     public const string NewFolder = "new_folder";
     public const string NewFile = "new_file";
+    public const string Compress = "compress";
+    public const string Extract = "extract";
     /// <summary>删除到回收区。</summary>
     public const string Delete = "delete";
     /// <summary>从回收区恢复。</summary>
@@ -25,6 +29,7 @@ public static class OpKind
     public static string Label(string? kind) => kind switch
     {
         Move => "移动", Copy => "复制", Rename => "重命名", BatchRename => "批量重命名", NewFolder => "新建文件夹", NewFile => "新建文件",
+        Compress => "压缩", Extract => "解压",
         Delete => "删除", Restore => "恢复", Purge => "彻底删除", Organize => "整理", Expire => "到期转出", SystemBin => "移入 Windows 回收站", _ => "整理",
     };
 }
@@ -226,6 +231,269 @@ public sealed class OperationEngine
     public TaskRecord Copy(IEnumerable<string> paths, string destination, Collision collision = Collision.KeepBoth,
         Action<int, int, string>? progress = null, TaskControl? control = null, PhaseCallback? phase = null) =>
         Transfer(OpKind.Copy, paths, destination, collision, progress, control, phase, null);
+
+    /// <summary>
+    /// 将选中的文件或文件夹压缩为 ZIP 归档。写入临时 .part 文件后以不覆盖方式发布；重名自动编号，支持 Ctrl+Z 撤销。
+    /// </summary>
+    public TaskRecord CompressZip(IEnumerable<string> paths, string? destinationFolder = null, string? archiveName = null)
+    {
+        var sources = Distinct(paths).Where(Files.Exists).ToList();
+        if (sources.Count == 0)
+            throw new GuixuException("没有可以压缩的文件或文件夹。");
+        var destination = ExistingFolder(string.IsNullOrWhiteSpace(destinationFolder)
+            ? (Path.GetDirectoryName(sources[0]) ?? throw new GuixuException("无法确定压缩包保存位置。"))
+            : destinationFolder);
+        string rawName;
+        if (!string.IsNullOrWhiteSpace(archiveName))
+        {
+            rawName = archiveName.Trim();
+            if (!rawName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                rawName += ".zip";
+        }
+        else if (sources.Count == 1)
+        {
+            var only = Path.GetFileName(sources[0]);
+            var stem = Directory.Exists(sources[0]) ? only : (Files.Stem(only) is { Length: > 0 } s ? s : only);
+            rawName = stem + ".zip";
+        }
+        else
+        {
+            var folderName = Path.GetFileName(destination.TrimEnd('\\', '/'));
+            rawName = (string.IsNullOrWhiteSpace(folderName) ? "归档" : folderName) + ".zip";
+        }
+        var target = Files.FreeTarget(destination, Names.Check(rawName), new HashSet<string>(), out _);
+        var item = Item(OpKind.Compress, sources[0], target, folder: false);
+        return Run(OpKind.Compress, destination, [item], (record, index, current) =>
+        {
+            var context = Context(record, index, null);
+            var temporary = Temporary(current.Target, context.Token);
+            context.Journal("copying", temporary);
+            var created = false;
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: false))
+                {
+                    created = true;
+                    var usedEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var source in sources)
+                        AddPathToZip(archive, source, "", usedEntries, temporary, current.Target);
+                }
+                context.Journal("verified", temporary);
+                _ops.RenameExclusive(temporary, current.Target);
+                context.Journal("published", temporary);
+            }
+            catch (Exception exception) when (Errors.IsExpected(exception))
+            {
+                if (created && File.Exists(temporary))
+                {
+                    try { _ops.Delete(temporary); }
+                    catch (Exception cleanup) when (Errors.IsExpected(cleanup)) { }
+                }
+                throw;
+            }
+        });
+    }
+
+    /// <summary>
+    /// 安全解压 ZIP 文件：严格拦截 Zip Slip 路径穿越，不静默覆盖已有文件，支持整批撤销。
+    /// intoSubfolder 为 true 时解压到以压缩包主名命名的全新子文件夹（重名自动编号）。
+    /// </summary>
+    public TaskRecord ExtractZip(string archivePath, string? destinationFolder = null, bool intoSubfolder = true)
+    {
+        var archive = ExistingEntry(archivePath);
+        if (Directory.Exists(archive))
+            throw new GuixuException("只能解压压缩文件。");
+        var baseFolder = ExistingFolder(string.IsNullOrWhiteSpace(destinationFolder)
+            ? (Path.GetDirectoryName(archive) ?? throw new GuixuException("无法确定解压目录。"))
+            : destinationFolder);
+        if (Files.IsLink(baseFolder))
+            throw new GuixuException("目标文件夹是链接，已拒绝解压。");
+        var resolvedBase = Paths.Resolve(baseFolder, strict: true);
+
+        // 先整体预检所有条目路径，防止路径穿越（Zip Slip）或非法文件名。
+        var plannedEntries = new List<(int EntryIndex, string RelativePath, bool IsDirectory)>();
+        try
+        {
+            using var inspect = ZipFile.OpenRead(archive);
+            for (var i = 0; i < inspect.Entries.Count; i++)
+            {
+                var raw = inspect.Entries[i].FullName;
+                if (string.IsNullOrEmpty(raw))
+                    continue;
+                var isDir = raw.EndsWith('/') || raw.EndsWith('\\');
+                var normalized = NormalizeSafeZipRelativePath(raw, isDir);
+                if (normalized.Length == 0)
+                    continue;
+                plannedEntries.Add((i, normalized, isDir));
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+        {
+            throw new GuixuException("压缩包已损坏或使用了不受支持的格式。");
+        }
+
+        if (intoSubfolder)
+        {
+            var stem = Files.Stem(Path.GetFileName(archive));
+            if (string.IsNullOrWhiteSpace(stem))
+                stem = "解压结果";
+            var extractRoot = Files.FreeTarget(baseFolder, Names.Check(stem), new HashSet<string>(), out _);
+            var item = Item(OpKind.Extract, archive, extractRoot, folder: true);
+            return Run(OpKind.Extract, baseFolder, [item], (record, index, current) =>
+            {
+                var context = Context(record, index, null);
+                var temporary = Temporary(current.Target, context.Token);
+                context.Journal("copying", temporary);
+                try
+                {
+                    Directory.CreateDirectory(temporary);
+                    ZipArchive zip;
+                    try
+                    {
+                        zip = ZipFile.OpenRead(archive);
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                    {
+                        throw new GuixuException("压缩包已损坏或使用了不受支持的格式。");
+                    }
+                    using (zip)
+                    {
+                        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var (entryIndex, relPath, isDir) in plannedEntries)
+                        {
+                            var dest = Path.GetFullPath(Path.Combine(temporary, relPath));
+                            if (!Paths.IsRelativeTo(dest, temporary))
+                                throw new GuixuException("压缩包包含不安全的路径，已拒绝解压。");
+                            if (isDir)
+                            {
+                                Directory.CreateDirectory(dest);
+                                continue;
+                            }
+                            if (entryIndex >= zip.Entries.Count)
+                                continue;
+                            var entry = zip.Entries[entryIndex];
+                            var parentDir = Path.GetDirectoryName(dest)!;
+                            Directory.CreateDirectory(parentDir);
+                            var safeDest = Files.FreeTarget(parentDir, Path.GetFileName(dest), reserved, out _);
+                            ExtractZipEntryExclusive(entry, safeDest);
+                        }
+                    }
+                    context.Journal("verified", temporary);
+                    _ops.RenameExclusive(temporary, current.Target);
+                    context.Journal("published", temporary);
+                }
+                catch (Exception exception) when (Errors.IsExpected(exception))
+                {
+                    if (Directory.Exists(temporary))
+                    {
+                        try { _ops.DeleteTree(temporary); }
+                        catch (Exception cleanup) when (Errors.IsExpected(cleanup)) { }
+                    }
+                    throw;
+                }
+            });
+        }
+
+        // 解压到当前文件夹：先校验路径中不含已存在的符号链接/联接，再将本次需新建的目录按深度升序排在文件之前；
+        // 每个文件通过独立 .part 临时文件写入再原子发布，绝不残留半截损坏文件且撤销顺序严格安全。
+        var reservedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var newDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var plannedFiles = new List<(int EntryIndex, string TargetPath)>();
+        foreach (var (entryIndex, relPath, isDir) in plannedEntries)
+        {
+            var dest = Path.GetFullPath(Path.Combine(baseFolder, relPath));
+            if (!Paths.IsRelativeTo(dest, baseFolder) || Paths.Same(dest, baseFolder))
+                throw new GuixuException("压缩包包含不安全的路径，已拒绝解压。");
+            EnsureNoLinksInExtractPath(dest, baseFolder, resolvedBase);
+
+            var dirToTrack = isDir ? dest : Path.GetDirectoryName(dest)!;
+            for (var cur = dirToTrack;
+                 !string.IsNullOrEmpty(cur) && !Paths.Same(cur, baseFolder) && Paths.IsRelativeTo(cur, baseFolder);
+                 cur = Path.GetDirectoryName(cur))
+            {
+                if (!Directory.Exists(cur))
+                    newDirs.Add(cur);
+            }
+
+            if (!isDir)
+            {
+                var parentDir = Path.GetDirectoryName(dest)!;
+                var safeDest = Files.FreeTarget(parentDir, Path.GetFileName(dest), reservedFiles, out _);
+                plannedFiles.Add((entryIndex, safeDest));
+            }
+        }
+
+        var orderedDirs = newDirs
+            .OrderBy(d => d.Count(c => c is '\\' or '/'))
+            .ThenBy(d => d, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var flatItems = new List<TaskItem>(orderedDirs.Count + plannedFiles.Count);
+        var flatEntryMap = new List<(int EntryIndex, bool IsDirectory)>(orderedDirs.Count + plannedFiles.Count);
+        foreach (var dir in orderedDirs)
+        {
+            flatItems.Add(Item(OpKind.Extract, archive, dir, folder: true));
+            flatEntryMap.Add((-1, true));
+        }
+        foreach (var (entryIndex, targetPath) in plannedFiles)
+        {
+            flatItems.Add(Item(OpKind.Extract, archive, targetPath, folder: false));
+            flatEntryMap.Add((entryIndex, false));
+        }
+
+        if (flatItems.Count == 0)
+            throw new GuixuException("压缩包里没有可解压的内容。");
+
+        ZipArchive openArchive;
+        try
+        {
+            openArchive = ZipFile.OpenRead(archive);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+        {
+            throw new GuixuException("压缩包已损坏或使用了不受支持的格式。");
+        }
+        using (openArchive)
+        {
+            return Run(OpKind.Extract, baseFolder, flatItems, (record, index, current) =>
+            {
+                var (entryIndex, isDir) = flatEntryMap[index];
+                EnsureNoLinksInExtractPath(current.Target, baseFolder, resolvedBase);
+                if (isDir)
+                {
+                    Directory.CreateDirectory(current.Target);
+                    return;
+                }
+                if (entryIndex < 0 || entryIndex >= openArchive.Entries.Count)
+                    throw new GuixuException("压缩包条目已不存在。");
+                var entry = openArchive.Entries[entryIndex];
+                var parentDir = Path.GetDirectoryName(current.Target)!;
+                Directory.CreateDirectory(parentDir);
+                EnsureNoLinksInExtractPath(current.Target, baseFolder, resolvedBase);
+
+                var context = Context(record, index, null);
+                var temporary = Temporary(current.Target, context.Token);
+                context.Journal("copying", temporary);
+                try
+                {
+                    ExtractZipEntryExclusive(entry, temporary);
+                    context.Journal("verified", temporary);
+                    _ops.RenameExclusive(temporary, current.Target);
+                    context.Journal("published", temporary);
+                }
+                catch (Exception exception) when (Errors.IsExpected(exception))
+                {
+                    if (File.Exists(temporary))
+                    {
+                        try { _ops.Delete(temporary); }
+                        catch (Exception cleanup) when (Errors.IsExpected(cleanup)) { }
+                    }
+                    throw;
+                }
+            });
+        }
+    }
 
     /// <summary>
     /// 执行一份确认过的整理预览（原位整理、整理到目标库，或分流规则跨多个目标库）。走同一套操作日志和撤销通道，
@@ -557,11 +825,37 @@ public sealed class OperationEngine
                     throw new GuixuException("文件夹里已有内容，保留。");
                 Directory.Delete(item.Target);
                 return null;
-            case OpKind.NewFile:
+            case OpKind.NewFile or OpKind.Compress:
                 if (!File.Exists(item.Target))
                     throw new GuixuException("文件已不在原处。");
                 if (!SameEntry(item.Target, item.TargetSignature, false))
                     throw new GuixuException("文件已被修改，保留。");
+                _ops.Delete(item.Target);
+                return null;
+            case OpKind.Extract:
+                if (item.Folder == true)
+                {
+                    if (!Directory.Exists(item.Target))
+                        throw new GuixuException("解压目录已不在原处。");
+                    if (!SameEntry(item.Target, item.TargetSignature, true))
+                        throw new GuixuException("解压目录已发生变化，保留现状。");
+                    if (!Directory.EnumerateFileSystemEntries(item.Target).Any())
+                    {
+                        Directory.Delete(item.Target);
+                        return null;
+                    }
+                    // 仅对“解压到子文件夹”整体发布的目录移入回收区；扁平解压新建的子目录若仍有保留文件则不回收。
+                    if (!string.IsNullOrEmpty(item.TransferToken))
+                    {
+                        item.RecycleId = RecycleEntryFor(record, index, item.Target).Id;
+                        return null;
+                    }
+                    throw new GuixuException("解压目录里仍有内容，保留现状。");
+                }
+                if (!File.Exists(item.Target))
+                    throw new GuixuException("解压文件已不在原处。");
+                if (!SameEntry(item.Target, item.TargetSignature, false))
+                    throw new GuixuException("解压后的文件已被修改，保留现状。");
                 _ops.Delete(item.Target);
                 return null;
             case OpKind.Delete:
@@ -712,7 +1006,7 @@ public sealed class OperationEngine
                     Fail(item, Text(item.Op == OpKind.SystemBin ? "没有放进 Windows 回收站，原处保留。" : "没有删除。"));
                 }
                 break;
-            case OpKind.Copy:
+            case OpKind.Copy or OpKind.Compress:
                 if (item.Stage is "published" && Files.Exists(item.Target))
                 {
                     Done(item);
@@ -720,7 +1014,25 @@ public sealed class OperationEngine
                 else
                 {
                     RemoveOwnPartial(item);
-                    Fail(item, Text("没有复制完成，已清理未完成的副本。"));
+                    Fail(item, Text(item.Op == OpKind.Compress ? "压缩没有完成，已清理临时文件。" : "没有复制完成，已清理未完成的副本。"));
+                }
+                break;
+            case OpKind.Extract:
+                if (item.Folder == true && string.IsNullOrEmpty(item.TransferToken))
+                {
+                    if (exception is null && Directory.Exists(item.Target))
+                        Done(item);
+                    else
+                        Fail(item, Text("解压目录没有建成。"));
+                }
+                else if (item.Stage is "published" && Files.Exists(item.Target))
+                {
+                    Done(item);
+                }
+                else
+                {
+                    RemoveOwnPartial(item);
+                    Fail(item, Text("解压没有完成，已清理临时文件。"));
                 }
                 break;
             default:
@@ -1171,6 +1483,117 @@ public sealed class OperationEngine
         catch (TaskCancelledException)
         {
             return false;
+        }
+    }
+
+    private static void AddPathToZip(
+        ZipArchive archive,
+        string sourcePath,
+        string prefix,
+        HashSet<string> usedEntries,
+        string skipTempPath,
+        string skipTargetPath)
+    {
+        if (Files.IsLink(sourcePath))
+            return;
+        if (Paths.Same(sourcePath, skipTempPath) || Paths.Same(sourcePath, skipTargetPath))
+            return;
+
+        var name = Path.GetFileName(sourcePath.TrimEnd('\\', '/'));
+        if (string.IsNullOrEmpty(name))
+            return;
+
+        var entryName = string.IsNullOrEmpty(prefix) ? name : $"{prefix}/{name}";
+        if (Directory.Exists(sourcePath))
+        {
+            var hasChildren = false;
+            foreach (var child in Directory.EnumerateFileSystemEntries(sourcePath))
+            {
+                hasChildren = true;
+                AddPathToZip(archive, child, entryName, usedEntries, skipTempPath, skipTargetPath);
+            }
+            if (!hasChildren)
+            {
+                var dirEntry = entryName + "/";
+                if (usedEntries.Add(dirEntry))
+                    archive.CreateEntry(dirEntry);
+            }
+            return;
+        }
+
+        if (!File.Exists(sourcePath))
+            return;
+        var uniqueEntry = entryName;
+        var suffix = 2;
+        while (!usedEntries.Add(uniqueEntry))
+        {
+            var dirPart = Path.GetDirectoryName(entryName)?.Replace('\\', '/');
+            var filePart = Path.GetFileName(entryName);
+            var numbered = $"{Files.Stem(filePart)} ({suffix++}){Files.Suffix(filePart)}";
+            uniqueEntry = string.IsNullOrEmpty(dirPart) ? numbered : $"{dirPart}/{numbered}";
+        }
+        var entry = archive.CreateEntry(uniqueEntry, CompressionLevel.Optimal);
+        try
+        {
+            entry.LastWriteTime = new DateTimeOffset(File.GetLastWriteTimeUtc(sourcePath), TimeSpan.Zero);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+        }
+        using var input = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var output = entry.Open();
+        input.CopyTo(output);
+    }
+
+    private static string NormalizeSafeZipRelativePath(string rawEntryName, bool isDirectory)
+    {
+        if (Path.IsPathRooted(rawEntryName) || rawEntryName.StartsWith('/') || rawEntryName.StartsWith('\\'))
+            throw new GuixuException("压缩包包含绝对路径，已拒绝解压。");
+        var parts = rawEntryName.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+            return "";
+        var clean = new List<string>(parts.Length);
+        foreach (var rawPart in parts)
+        {
+            var part = rawPart.Trim();
+            if (part is "." or ".." || part.Contains(':'))
+                throw new GuixuException("压缩包包含不安全的路径（可能存在路径穿越），已拒绝解压。");
+            clean.Add(Names.Check(part));
+        }
+        return Path.Combine([.. clean]);
+    }
+
+    private static void EnsureNoLinksInExtractPath(string targetPath, string baseFolder, string resolvedBase)
+    {
+        for (var cur = targetPath;
+             !string.IsNullOrEmpty(cur) && !Paths.Same(cur, baseFolder) && Paths.IsRelativeTo(cur, baseFolder);
+             cur = Path.GetDirectoryName(cur))
+        {
+            if (Files.Exists(cur) && Files.IsLink(cur))
+                throw new GuixuException("目标路径包含链接，已拒绝解压。");
+        }
+        var resolved = Paths.Resolve(targetPath);
+        if (!Paths.IsRelativeTo(resolved, resolvedBase))
+            throw new GuixuException("目标路径超出选定文件夹（包含链接），已拒绝解压。");
+    }
+
+    private static void ExtractZipEntryExclusive(ZipArchiveEntry entry, string targetPath)
+    {
+        try
+        {
+            using var input = entry.Open();
+            using var output = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            input.CopyTo(output);
+            output.Flush(flushToDisk: true);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+        {
+            throw new GuixuException("压缩包条目损坏或使用了不受支持的加密/压缩格式。");
+        }
+        if (entry.LastWriteTime.Year >= 1980)
+        {
+            try { File.SetLastWriteTimeUtc(targetPath, entry.LastWriteTime.UtcDateTime); }
+            catch (Exception) { }
         }
     }
 }

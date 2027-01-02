@@ -320,9 +320,14 @@ public sealed partial class MainWindow
                     await MoveFavoriteAsync(source, index);
                 }
             };
-            visual.RightTapped += (_, args) =>
+            visual.RightTapped += async (_, args) =>
             {
                 args.Handled = true;
+                if (!favorite.Missing && Down(Windows.System.VirtualKey.Shift))
+                {
+                    await ShowNativeContextMenuAsync([favorite.Path], null, refreshDual: false);
+                    return;
+                }
                 FavoriteContextMenu(favorite, index).ShowAt(visual, args.GetPosition(visual));
             };
             SidebarTop.Children.Add(visual);
@@ -347,9 +352,14 @@ public sealed partial class MainWindow
                     _ui.Meter(used, used > 0.9 ? p.Danger : p.Accent)),
             };
             var visual = Clickable(item, () => NavigateAsync(new Location(drive.Path, null)), drive.Path, new Location(drive.Path, null));
-            visual.RightTapped += (_, args) =>
+            visual.RightTapped += async (_, args) =>
             {
                 args.Handled = true;
+                if (Down(Windows.System.VirtualKey.Shift))
+                {
+                    await ShowNativeContextMenuAsync([drive.Path], null, refreshDual: false);
+                    return;
+                }
                 FolderTreeContextMenu(drive.Path).ShowAt(visual, args.GetPosition(visual));
             };
             SidebarTop.Children.Add(visual);
@@ -369,9 +379,14 @@ public sealed partial class MainWindow
                 var item = _ui.SidebarItem(Glyph.Library, library.Name, selected, iconColor: tones[i % tones.Length]);
                 ToolTipService.SetToolTip(item, $"{library.Path}（{library.Standard}；可拖入文件按规则整理）");
                 var visual = Clickable(item, () => NavigateAsync(new Location(library.Path, null)), null, new Location(library.Path, null));
-                visual.RightTapped += (_, args) =>
+                visual.RightTapped += async (_, args) =>
                 {
                     args.Handled = true;
+                    if (Down(Windows.System.VirtualKey.Shift))
+                    {
+                        await ShowNativeContextMenuAsync([library.Path], null, refreshDual: false);
+                        return;
+                    }
                     LibraryContextMenu(library).ShowAt(visual, args.GetPosition(visual));
                 };
                 AttachLibraryDropTarget(visual, library);
@@ -503,9 +518,14 @@ public sealed partial class MainWindow
             };
             ToolTipService.SetToolTip(row, child);
             var visual = Clickable(row, () => NavigateAsync(new Location(child, null)), child, new Location(child, null));
-            visual.RightTapped += (_, args) =>
+            visual.RightTapped += async (_, args) =>
             {
                 args.Handled = true;
+                if (Down(Windows.System.VirtualKey.Shift))
+                {
+                    await ShowNativeContextMenuAsync([child], null, refreshDual: false);
+                    return;
+                }
                 FolderTreeContextMenu(child).ShowAt(visual, args.GetPosition(visual));
             };
             SidebarTop.Children.Add(visual);
@@ -561,6 +581,8 @@ public sealed partial class MainWindow
         Add("下移", Glyph.ChevronDown, () => MoveFavoriteAsync(favorite.Path, index + 1), index < _favorites.Count - 1);
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("取消固定", Glyph.Cancel, () => UnpinFavoriteAsync(favorite.Path));
+        if (!favorite.Missing)
+            AppendFolderShellMenuItems(menu, favorite.Path);
         return menu;
     }
 
@@ -580,6 +602,7 @@ public sealed partial class MainWindow
         else
             Add("固定到收藏夹", Glyph.Pin, () => PinFavoriteAsync(folder));
         Add("整理此文件夹…", Glyph.Wand, () => OpenOrganizeInPlaceAsync(folder));
+        AppendFolderShellMenuItems(menu, folder);
         return menu;
     }
 
@@ -592,6 +615,7 @@ public sealed partial class MainWindow
         var openWin = new MenuFlyoutItem { Text = "在新窗口中打开", Icon = new FontIcon { Glyph = Glyph.NewWindow } };
         openWin.Click += async (_, _) => await OpenNewWindowAsync(new Location(library.Path, null));
         menu.Items.Add(openWin);
+        AppendFolderShellMenuItems(menu, library.Path);
         return menu;
     }
 

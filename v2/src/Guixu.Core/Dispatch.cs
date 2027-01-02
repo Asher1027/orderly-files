@@ -70,6 +70,8 @@ public sealed partial class AutomationSettings
     [JsonPropertyName("recycle_keep_days")] public int RecycleKeepDays { get; set; } = 30;
     /// <summary>是否在系统文件夹右键菜单中添加“用归序打开”。</summary>
     [JsonPropertyName("context_menu_enabled")] public bool ContextMenuEnabled { get; set; }
+    /// <summary>默认终端与 PowerShell 宿主偏好（auto / wt / pwsh / powershell / cmd）。</summary>
+    [JsonPropertyName("preferred_terminal")] public string PreferredTerminal { get; set; } = "auto";
     /// <summary>是否已展示过首次启动三步引导。</summary>
     [JsonPropertyName("onboarding_shown")] public bool OnboardingShown { get; set; }
     /// <summary>最近使用的托管库编号（悬浮球展开时展示前两个有效库）。</summary>

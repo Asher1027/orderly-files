@@ -869,6 +869,104 @@ public sealed partial class MainWindow
                 ? null : "工具分析页或配置导出导入校验失败";
         });
 
+        await Step("资源管理器级右键菜单、打开方式、PowerShell 适配与可撤销 ZIP", async () =>
+        {
+            static List<string> MenuTexts(Microsoft.UI.Xaml.Controls.MenuFlyout menu)
+            {
+                var names = new List<string>();
+                void Walk(IList<Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase> items)
+                {
+                    foreach (var it in items)
+                    {
+                        if (it is Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem sub)
+                        {
+                            names.Add(sub.Text);
+                            Walk(sub.Items);
+                        }
+                        else if (it is Microsoft.UI.Xaml.Controls.MenuFlyoutItem leaf)
+                        {
+                            names.Add(leaf.Text);
+                        }
+                    }
+                }
+                Walk(menu.Items);
+                return names;
+            }
+
+            var ctxWork = Path.Combine(root, "右键自检");
+            Directory.CreateDirectory(ctxWork);
+            var txtFile = Path.Combine(ctxWork, "hello.txt");
+            var ps1File = Path.Combine(ctxWork, "run.ps1");
+            File.WriteAllText(txtFile, "hello context menu");
+            File.WriteAllText(ps1File, "Write-Host 'ok'");
+            await NavigateAsync(new Location(ctxWork, null));
+
+            // 1) 普通文件右键菜单：打开方式 + 选择其他应用 + 终端 + 压缩 + 属性 + 显示更多选项
+            SelectPaths([txtFile]);
+            var fileMenu = MenuTexts(BuildContextMenuForTest(onItems: true));
+            foreach (var required in new[] { "打开方式", "选择其他应用…", "压缩为 ZIP 文件", "属性", "显示更多选项" })
+            {
+                if (!fileMenu.Contains(required))
+                    return $"普通文件右键菜单缺少“{required}”：{string.Join("、", fileMenu)}";
+            }
+
+            // 2) .ps1 脚本右键菜单：PowerShell 运行 + 管理员运行 + 打开方式
+            SelectPaths([ps1File]);
+            var ps1Menu = MenuTexts(BuildContextMenuForTest(onItems: true));
+            foreach (var required in new[] { "打开方式", "使用 PowerShell 运行", "使用 PowerShell (管理员) 运行", "属性", "显示更多选项" })
+            {
+                if (!ps1Menu.Contains(required))
+                    return $".ps1 右键菜单缺少“{required}”：{string.Join("、", ps1Menu)}";
+            }
+
+            // 3) 空白处右键菜单：PowerShell、终端子菜单、新建 PowerShell 脚本、排序、查看、撤销、属性、显示更多选项
+            var bgMenu = MenuTexts(BuildContextMenuForTest(onItems: false));
+            foreach (var required in new[] { "新建", "PowerShell 脚本", "在 PowerShell 中打开", "终端与 PowerShell", "排序方式", "查看", "撤销", "属性", "显示更多选项" })
+            {
+                if (!bgMenu.Contains(required))
+                    return $"空白处右键菜单缺少“{required}”：{string.Join("、", bgMenu)}";
+            }
+
+            // 4) 双栏右栏菜单一致性
+            await ToggleDualPaneAsync(ctxWork);
+            var dualBgMenu = MenuTexts(BuildDualContextMenuForTest(onItems: false));
+            await ToggleDualPaneAsync();
+            if (!dualBgMenu.Contains("在 PowerShell 中打开") || !dualBgMenu.Contains("显示更多选项"))
+                return $"双栏右键菜单不完整：{string.Join("、", dualBgMenu)}";
+
+            // 5) 打开方式推荐应用枚举（系统自带记事本等）
+            var openWithApps = ShellInterop.EnumerateOpenWithHandlers(txtFile);
+            if (openWithApps.Count == 0)
+                return "未能从 SHAssocEnumHandlers 枚举到 .txt 的打开方式";
+
+            // 6) 快捷方式 (.lnk) 创建与目标解析
+            var lnk = ShellInterop.CreateShortcut(txtFile, ctxWork);
+            var resolved = ShellInterop.ResolveShortcutTarget(lnk);
+            if (!File.Exists(lnk) || !Same(resolved, txtFile))
+                return $"快捷方式创建或解析异常：lnk={lnk}, resolved={resolved}";
+
+            // 7) 经 IPC 压缩为 ZIP -> 解压到子文件夹 -> 撤销
+            await CompressPathsAsync([txtFile], ctxWork, isDualPane: false);
+            var zipPath = Path.Combine(ctxWork, "hello.zip");
+            if (!File.Exists(zipPath))
+                return "压缩为 ZIP 失败，未生成 hello.zip";
+            await ExtractZipAsync(zipPath, ctxWork, intoSubfolder: true, isDualPane: false);
+            var extractedDir = Path.Combine(ctxWork, "hello");
+            if (!File.Exists(Path.Combine(extractedDir, "hello.txt")))
+                return "解压到子文件夹失败";
+            await UndoAsync();
+            if (Directory.Exists(extractedDir))
+                return "撤销 ZIP 解压未生效";
+            await UndoAsync();
+            if (File.Exists(zipPath))
+                return "撤销 ZIP 压缩未生效";
+
+            await NavigateAsync(new Location(root, null));
+            Directory.Delete(ctxWork, recursive: true);
+            await RefreshAsync();
+            return null;
+        });
+
         // 截图：主窗口、时间线和回收区各一张，和报告放在一起，用来对照设计稿。不碰屏幕，只渲染窗口自己的内容。
         await Step("截图", async () =>
         {

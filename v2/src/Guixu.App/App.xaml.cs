@@ -514,8 +514,24 @@ public sealed record SpikeOptions(
                 return null;
             return index + 1 < args.Length && !args[index + 1].StartsWith("--", StringComparison.Ordinal) ? args[index + 1] : "";
         }
+        static string? NormalizeOpenPath(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return raw;
+            var trimmed = raw.Trim().Trim('"');
+            if (trimmed.Length == 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':')
+                trimmed += "\\";
+            try
+            {
+                return Path.GetFullPath(trimmed);
+            }
+            catch (Exception)
+            {
+                return trimmed;
+            }
+        }
         return new SpikeOptions(
-            Value("--open"), Value("--report"), args.Contains("--exit"), Value("--pipe"), args.Contains("--notify"),
+            NormalizeOpenPath(Value("--open")), Value("--report"), args.Contains("--exit"), Value("--pipe"), args.Contains("--notify"),
             Value("--search"), Value("--design"), Value("--theme"), Value("--aumid"),
             args.Contains("--spike"), Value("--agent"), Value("--data"), Value("--recycle"),
             Value("--selftest"), Value("--page"), Value("--send-toast"),

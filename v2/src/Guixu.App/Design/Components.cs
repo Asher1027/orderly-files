@@ -20,7 +20,9 @@ public static class Glyph
         Accept = "", Cancel = "", Info = "", Warning = "", List = "", Grid = "",
         Pin = "", Open = "", Clock = "", Sort = "", Edit = "", ChevronRight = "",
         ChevronDown = "", Close = "", Pause = "", Wand = "", Restore = "",
-        Cut = "\uE8C6", NewFolder = "\uE8F4", Link = "\uE71B", NewWindow = "\uE8A7";
+        Cut = "\uE8C6", NewFolder = "\uE8F4", Link = "\uE71B", NewWindow = "\uE8A7",
+        Terminal = "\uE756", Shield = "\uE72E", Share = "\uE72D", OpenWith = "\uE7AC",
+        Wallpaper = "\uE91B", Play = "\uE768", Locate = "\uE81D", Shortcut = "\uE8A7";
 }
 
 /// <summary>

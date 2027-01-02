@@ -127,6 +127,7 @@ public sealed partial class SearchWindow : Window
 
     public async Task ShowSearchAsync(string? initialQuery = null, bool activate = true)
     {
+        _suppressAutoHide = false;
         _standalonePreviewOnly = false;
         QuickPresenter.Close();
         CenterOnCurrentMonitor(DefaultWidth, CompactHeight);
@@ -359,6 +360,7 @@ public sealed partial class SearchWindow : Window
 
             var grid = Ui.Columns("auto,*,auto", Space3, icon, textCol, trailing);
             grid.Height = 46;
+            grid.Tag = item;
             item.Visual = grid;
             _visualRows.Add(grid);
         }
@@ -496,6 +498,14 @@ public sealed partial class SearchWindow : Window
                 await OpenItemPreviewAsync(item);
             }
         }
+        else if (alt && e.Key == VirtualKey.Enter)
+        {
+            if (SelectedItem() is { IsCommand: false } propItem)
+            {
+                e.Handled = true;
+                ShowSearchItemProperties(propItem);
+            }
+        }
         else if (e.Key == VirtualKey.Enter && !IsFocusInTextBox())
         {
             e.Handled = true;
@@ -521,6 +531,193 @@ public sealed partial class SearchWindow : Window
 
     private async void OnResultDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) =>
         await ExecuteSelectedAsync(locateInMain: IsDown(VirtualKey.Control));
+
+    private void OnResultRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        SearchRowItem? hit = null;
+        for (var node = e.OriginalSource as DependencyObject; node is not null; node = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(node))
+        {
+            if (node is FrameworkElement { Tag: SearchRowItem tagged })
+            {
+                hit = tagged;
+                break;
+            }
+        }
+        if (hit is null || hit.IsCommand)
+            return;
+        var idx = _items.IndexOf(hit);
+        if (idx >= 0)
+            ResultList.SelectedIndex = idx;
+        e.Handled = true;
+
+        if (IsDown(VirtualKey.Shift))
+        {
+            ShowSearchNativeMenu(hit);
+            return;
+        }
+        BuildSearchItemMenu(hit).ShowAt(ResultList, e.GetPosition(ResultList));
+    }
+
+    private MenuFlyout BuildSearchItemMenu(SearchRowItem item)
+    {
+        var menu = new MenuFlyout();
+        menu.Opening += (_, _) => _suppressAutoHide = true;
+        menu.Closed += (_, _) => _suppressAutoHide = false;
+
+        void Add(string text, string glyph, Func<Task> action, string? keys = null)
+        {
+            var mi = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph }, KeyboardAcceleratorTextOverride = keys ?? "" };
+            mi.Click += async (_, _) => await action();
+            menu.Items.Add(mi);
+        }
+
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        var avail = TerminalSpecs.Detect();
+        var preferred = TerminalSpecs.ParseKind(_cachedAuto?.Settings.PreferredTerminal);
+
+        Add("打开", Glyph.Open, async () => { await ExecuteSelectedAsync(locateInMain: false); }, "Enter");
+        Add("快速预览", Glyph.Search, () => OpenItemPreviewAsync(item), "Space");
+        Add("打开文件所在的位置", Glyph.Locate, async () => { await ExecuteSelectedAsync(locateInMain: true); }, "Ctrl+Enter");
+
+        if (!item.IsFolder)
+        {
+            var openWith = new MenuFlyoutSubItem { Text = "打开方式", Icon = new FontIcon { Glyph = Glyph.OpenWith } };
+            var apps = ShellInterop.EnumerateOpenWithHandlers(item.Path);
+            foreach (var app in apps)
+            {
+                var captured = app;
+                var appItem = new MenuFlyoutItem { Text = captured.DisplayName, Icon = new FontIcon { Glyph = Glyph.App } };
+                appItem.Click += (_, _) =>
+                {
+                    if (ShellInterop.InvokeOpenWithHandler(item.Path, captured.HandlerKey) is { } err)
+                        SummaryText.Text = err;
+                    else
+                        Dismiss();
+                };
+                openWith.Items.Add(appItem);
+            }
+            if (apps.Count > 0)
+                openWith.Items.Add(new MenuFlyoutSeparator());
+            var choose = new MenuFlyoutItem { Text = "选择其他应用…", Icon = new FontIcon { Glyph = Glyph.OpenWith } };
+            choose.Click += (_, _) =>
+            {
+                _suppressAutoHide = true;
+                try
+                {
+                    ShellInterop.ShowOpenWithDialog(hwnd, item.Path);
+                    Dismiss();
+                }
+                finally
+                {
+                    _suppressAutoHide = false;
+                }
+            };
+            openWith.Items.Add(choose);
+            menu.Items.Add(openWith);
+
+            if (ShellInterop.IsPowerShellScript(item.Path))
+            {
+                Add("使用 PowerShell 运行", Glyph.Play, () =>
+                {
+                    var spec = TerminalSpecs.BuildRunPowerShellScript(item.Path, preferred, elevated: false, avail);
+                    if (ShellInterop.LaunchTerminal(spec) is { } err) SummaryText.Text = err;
+                    else Dismiss();
+                    return Task.CompletedTask;
+                });
+                Add("使用 PowerShell (管理员) 运行", Glyph.Shield, () =>
+                {
+                    var spec = TerminalSpecs.BuildRunPowerShellScript(item.Path, preferred, elevated: true, avail);
+                    if (ShellInterop.LaunchTerminal(spec) is { } err) SummaryText.Text = err;
+                    else Dismiss();
+                    return Task.CompletedTask;
+                });
+            }
+            else if (ShellInterop.CanRunAsAdmin(item.Path))
+            {
+                Add("以管理员身份运行", Glyph.Shield, () =>
+                {
+                    if (ShellInterop.RunAsAdmin(item.Path) is { } err) SummaryText.Text = err;
+                    else Dismiss();
+                    return Task.CompletedTask;
+                });
+            }
+        }
+
+        var termDir = item.IsFolder ? item.Path : (Path.GetDirectoryName(item.Path) ?? "");
+        if (termDir.Length > 0 && Directory.Exists(termDir))
+        {
+            Add(item.IsFolder ? "在 PowerShell 中打开" : "在 PowerShell 中打开所在位置", Glyph.Terminal, () =>
+            {
+                var spec = TerminalSpecs.BuildOpenFolder(preferred, termDir, elevated: false, avail);
+                if (ShellInterop.LaunchTerminal(spec) is { } err) SummaryText.Text = err;
+                else Dismiss();
+                return Task.CompletedTask;
+            });
+            Add("在 PowerShell 中打开 (管理员)", Glyph.Shield, () =>
+            {
+                var spec = TerminalSpecs.BuildOpenFolder(preferred, termDir, elevated: true, avail);
+                if (ShellInterop.LaunchTerminal(spec) is { } err) SummaryText.Text = err;
+                else Dismiss();
+                return Task.CompletedTask;
+            });
+        }
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("复制文件地址", Glyph.Link, () =>
+        {
+            if (CopySelectedPathText() is { } copied)
+                SummaryText.Text = $"已复制路径：{copied}";
+            return Task.CompletedTask;
+        }, "Ctrl+C");
+        Add("在资源管理器中显示", Glyph.Folder, () =>
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{item.Path}\"") { UseShellExecute = true })?.Dispose();
+            Dismiss();
+            return Task.CompletedTask;
+        });
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("属性", Glyph.Info, () =>
+        {
+            ShowSearchItemProperties(item);
+            return Task.CompletedTask;
+        }, "Alt+Enter");
+        Add("显示更多选项", Glyph.More, () =>
+        {
+            ShowSearchNativeMenu(item);
+            return Task.CompletedTask;
+        }, "Shift+右键");
+        return menu;
+    }
+
+    private void ShowSearchItemProperties(SearchRowItem item)
+    {
+        _suppressAutoHide = true;
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (ShellInterop.ShowProperties(hwnd, [item.Path]) is { } err)
+                SummaryText.Text = err;
+        }
+        finally
+        {
+            _suppressAutoHide = false;
+        }
+    }
+
+    private void ShowSearchNativeMenu(SearchRowItem item)
+    {
+        _suppressAutoHide = true;
+        try
+        {
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            ShellInterop.ShowNativeContextMenu(hwnd, [item.Path], null);
+        }
+        finally
+        {
+            _suppressAutoHide = false;
+        }
+    }
 
     private void OnDragItemsStarting(object sender, DragItemsStartingEventArgs e)
     {

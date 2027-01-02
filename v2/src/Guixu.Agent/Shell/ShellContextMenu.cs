@@ -10,6 +10,7 @@ internal static class ShellContextMenu
 {
     private const string DirKey = @"Software\Classes\Directory\shell\GuixuOpen";
     private const string BgKey = @"Software\Classes\Directory\Background\shell\GuixuOpen";
+    private const string DriveKey = @"Software\Classes\Drive\shell\GuixuOpen";
 
     public static void Apply(bool enabled)
     {
@@ -19,13 +20,15 @@ internal static class ShellContextMenu
             {
                 Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(DirKey, throwOnMissingSubKey: false);
                 Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(BgKey, throwOnMissingSubKey: false);
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(DriveKey, throwOnMissingSubKey: false);
                 return;
             }
             var appExe = NotificationSender.FindUiExecutable();
             if (string.IsNullOrEmpty(appExe))
                 return;
-            WriteEntry(DirKey, appExe, "\"%1\"");
-            WriteEntry(BgKey, appExe, "\"%V\"");
+            WriteEntry(DirKey, appExe, "\"%1\\.\"");
+            WriteEntry(BgKey, appExe, "\"%V\\.\"");
+            WriteEntry(DriveKey, appExe, "\"%1\\.\"");
         }
         catch (Exception)
         {

@@ -25,6 +25,8 @@ public static class OpSummary
             OpKind.Expire => done > 0 ? $"回收区里{Count(only, done)}已到保留期，转入 Windows 回收站" : null,
             OpKind.Restore => done > 0 ? $"已恢复{Count(only, done)}" : null,
             OpKind.Purge => done > 0 ? $"已彻底删除{Count(only, done)}" : null,
+            OpKind.Compress => done > 0 ? $"已压缩为“{Path.GetFileName(record.Items[0].Target)}”" : null,
+            OpKind.Extract => done > 0 ? (record.Items.Count == 1 && record.Items[0].Folder == true ? $"已解压到“{Path.GetFileName(record.Items[0].Target)}”" : $"已解压 {done} 个项目") : null,
             _ => done > 0 ? $"已{OpKind.Label(record.Kind)}{Count(only, done)}" : null,
         };
         var parts = new List<string>();

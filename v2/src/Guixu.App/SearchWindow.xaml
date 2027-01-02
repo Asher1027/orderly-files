@@ -29,6 +29,7 @@
                           CanDragItems="True"
                           DragItemsStarting="OnDragItemsStarting"
                           DoubleTapped="OnResultDoubleTapped"
+                          RightTapped="OnResultRightTapped"
                           SelectionChanged="OnResultSelectionChanged">
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">

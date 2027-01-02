@@ -66,6 +66,10 @@ public static class OpMethods
     /// <summary>paths，destination，collision 可省（keep_both | skip）。</summary>
     public const string Move = "op.move";
     public const string Copy = "op.copy";
+    /// <summary>paths，destination 可省，name 可省：压缩为 ZIP 归档。</summary>
+    public const string Compress = "op.compress";
+    /// <summary>path，destination 可省，intoSubfolder：安全解压 ZIP 归档。</summary>
+    public const string Extract = "op.extract";
     /// <summary>paths：删除到回收区。</summary>
     public const string Delete = "op.delete";
     /// <summary>paths：彻底删除，不能撤销。界面必须先单独确认。</summary>
@@ -82,7 +86,7 @@ public static class OpMethods
     public const string RecyclePurge = "recycle.purge";
 
     public static bool IsMutation(string method) =>
-        method is NewFolder or NewFile or Rename or Move or Copy or Delete or Purge or Undo or RecycleRestore or RecyclePurge
+        method is NewFolder or NewFile or Rename or Move or Copy or Compress or Extract or Delete or Purge or Undo or RecycleRestore or RecyclePurge
             or OrganizeMethods.Apply or AutomationMethods.OrganizeDownloads or AutomationMethods.OrganizeWatch or SuggestionMethods.Accept or BallMethods.Drop
             or ToolMethods.BatchRenameApply or ToolMethods.ConfigImport;
 }
@@ -364,6 +368,7 @@ public sealed class AutomationSettingsDto
     [JsonPropertyName("searchHotkey")] public string SearchHotkey { get; set; } = "Alt+S";
     [JsonPropertyName("recycleKeepDays")] public int RecycleKeepDays { get; set; } = 30;
     [JsonPropertyName("contextMenuEnabled")] public bool ContextMenuEnabled { get; set; }
+    [JsonPropertyName("preferredTerminal")] public string PreferredTerminal { get; set; } = "auto";
     [JsonPropertyName("onboardingShown")] public bool OnboardingShown { get; set; }
     [JsonPropertyName("pausedUntilUtc")] public string? PausedUntilUtc { get; set; }
     [JsonPropertyName("dispatchRules")] public List<DispatchRuleDto> DispatchRules { get; set; } = [];
@@ -792,6 +797,7 @@ public sealed class OpRequest
     [JsonPropertyName("itemIndex")] public int? ItemIndex { get; set; }
     [JsonPropertyName("collision")] public string? Collision { get; set; }
     [JsonPropertyName("text")] public string? Text { get; set; }
+    [JsonPropertyName("intoSubfolder")] public bool IntoSubfolder { get; set; }
 }
 
 public sealed class OpItemDto
