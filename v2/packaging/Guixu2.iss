@@ -61,10 +61,13 @@ Name: "{autodesktop}\归序"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Guixu2"; ValueData: """{app}\{#MyAgentExe}"""; Flags: uninsdeletevalue; Tasks: autostart
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\GuixuOpen"; ValueType: string; ValueName: ""; ValueData: "用归序打开"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\GuixuOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe}"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\GuixuOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --open ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\GuixuOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --open ""%1\."""; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GuixuOpen"; ValueType: string; ValueName: ""; ValueData: "用归序打开"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GuixuOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe}"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GuixuOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --open ""%V"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\GuixuOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --open ""%V\."""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\GuixuOpen"; ValueType: string; ValueName: ""; ValueData: "用归序打开"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\GuixuOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe}"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\GuixuOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --open ""%1\."""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\{#MyAgentExe}"; Parameters: "--stop"; Flags: runhidden; StatusMsg: "正在停止旧版后台服务..."
